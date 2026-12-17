@@ -47,6 +47,9 @@ struct query {
 
 	/* if set, the request came through a proxy */
 	int is_proxied;
+	/* if set, the response may be padded */
+	int may_pad;
+
 	/* the client address
 	 * the same as remote_addr if not proxied */
 #ifdef INET6
@@ -157,10 +160,6 @@ struct query {
 	/* position for the end of SOA record, for UDP truncation */
 	size_t ixfr_pos_of_newsoa;
 
-#ifdef MTL_MODE_FULL_CODE	
-	uint16_t reply_full;
-#endif
-
 #ifdef RATELIMIT
 	/* if we encountered a wildcard, its domain */
 	domain_type *wildcard_domain;
@@ -218,6 +217,20 @@ query_type *query_create(region_type *region,
 			 uint16_t *compressed_dname_offsets,
 			 size_t compressed_dname_size,
 			 domain_type **compressed_dnames);
+
+/*
+ * Create a new query structure with buffer pointing to existing memory.
+ */
+query_type *query_create_with_buffer(region_type *region,
+                                     uint16_t *compressed_dname_offsets,
+                                     size_t compressed_dname_size,
+                                     domain_type **compressed_dnames,
+                                     struct buffer *buffer);
+
+/*
+ * Replace the query's buffer data.
+ */
+void query_set_buffer_data(query_type *q, void *data, size_t data_capacity);
 
 /*
  * Reset a query structure so it is ready for receiving and processing

@@ -230,3 +230,63 @@ v20	HTTPS	\# 35 (
 68 32                                              ; alpn value
 )
 
+ohttp-s1	HTTPS	\# 14 (
+00 01                ; priority
+00                   ; target
+00 01 00 03 02 68 32 ; alpn=h2
+00 08 00 00          ; ohttp
+)
+ohttp-s2	HTTPS	\# 13 (
+00 01                ; priority
+00                   ; target
+00 00 00 02 00 08    ; mandatory=ohttp                      
+00 08 00 00          ; ohttp
+)
+ohttp-s3	SVCB	\# 50 (
+00 01                                                       ; priority
+03 64 6f 68 07 65 78 61 6d 70 6c 65 03 6e 65 74 00          ; target
+00 01 00 03 02 68 32                                        ; alpn=h2
+00 07 00 10 2f 64 6e 73 2d 71 75 65 72 79 7b 3f 64 6e 73 7d ; dohpath=/dns-query{?dns}
+00 08 00 00                                                 ; ohttp
+)
+tsg-s1	7200	IN	SVCB	\# 36 (
+00 03                                                       ; priority
+06 73 65 72 76 65 72 07 65 78 61 6d 70 6c 65 03 6e 65 74 00 ; target
+00 03 00 02 1f 44                                           ; port="8004"
+00 09 00 04 00 1d 00 17                                     ; tls-supported-groups=2923
+)
+docpath-s1	1576	IN	SVCB	\# 30 (
+ 00 01                                              ; priority (1)
+ 03 64 6e 73 07 65 78 61 6d 70 6c 65 03 6f 72 67 00 ; target (dns.example.org)
+ 00 01 00 03 02 63 6f                               ; alpn=co
+ 00 0a 00 00                                        ; docpath
+)
+docpath-s2	85	IN	SVCB	\# 34 (
+ 00 01                                              ; priority (1)
+ 03 64 6e 73 07 65 78 61 6d 70 6c 65 03 6f 72 67 00 ; target (dns.example.org)
+ 00 01 00 03 02 63 6f                               ; alpn=co
+ 00 0a 00 04 03 64 6e 73                            ; docpath=dns
+)
+docpath-s3	1643	IN	SVCB	\# 34 (
+ 00 01                                              ; priority (1)
+ 03 64 6e 73 07 65 78 61 6d 70 6c 65 03 6f 72 67 00 ; target (dns.example.org)
+ 00 01 00 03 02 63 6f                               ; alpn=co
+ 00 0a 00 04 01 6e 01 73                            ; docpath=n,s
+)
+docpath-s4	429	IN	SVCB	\# 44 (
+ 00 01                                              ; priority (1)
+ 03 64 6e 73 07 65 78 61 6d 70 6c 65 03 6f 72 67 00 ; target (dns.example.org)
+ 00 01 00 06 02 68 33 02 63 6f                      ; alpn=h3,co
+ 00 07 00 07 2f 7b 3f 64 6e 73 7d                   ; dohpath=/{?dns}
+ 00 0a 00 00                                        ; docpath
+)
+pvd-s1	3600	IN	HTTPS	\# 17 (
+ 00 01                                              ; priority (1)
+ 00 ; target (dns.example.org)
+ 00 01 00 06 02 68 33 02 68 32                      ; alpn=h3,h2
+ 00 0b 00 00                                        ; pvd
+)
+oots-s1	300	IN	SVCB	\# 18 000100000c000b04646f35336403646f740a
+oots-s2	300	IN	SVCB	\# 23 000100000c001004646f35336403646f740503646f7105
+oots-s3	300	IN	SVCB	\# 28 000100000c001504646f35336403646f741903646f680a03646f710a
+

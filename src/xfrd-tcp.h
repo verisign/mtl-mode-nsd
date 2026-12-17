@@ -187,6 +187,8 @@ struct xfrd_tcp* xfrd_tcp_create(struct region* region, size_t bufsize);
 void xfrd_tcp_obtain(struct xfrd_tcp_set* set, struct xfrd_zone* zone);
 /* release tcp connection for a zone (starts waiting) */
 void xfrd_tcp_release(struct xfrd_tcp_set* set, struct xfrd_zone* zone);
+/* remove zone from tcp waiting list */
+void tcp_zone_waiting_list_remove(struct xfrd_zone* z);
 /* release tcp pipe entirely (does not stop the zones inside it) */
 void xfrd_tcp_pipe_release(struct xfrd_tcp_set* set,
 	struct xfrd_tcp_pipeline* tp, int conn);
@@ -249,5 +251,10 @@ struct xfrd_tcp_pipeline* xfrd_tcp_pipeline_create(region_type* region,
 	int tcp_pipeline);
 /* pick num uint16_t values, from 0..max-1, store in array */
 void pick_id_values(uint16_t* array, int num, int max);
+
+#ifdef HAVE_SSL
+void get_cert_info(SSL* ssl, region_type* region, char** cert_serial,
+	char** key_id, char** cert_algorithm, char** tls_version);
+#endif
 
 #endif /* XFRD_TCP_H */

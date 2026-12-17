@@ -14,6 +14,7 @@
 #include "packet.h"
 #include "query.h"
 #include "rdata.h"
+#include "dns.h"
 #include "val_pqc_algo.h"
 
 int round_robin = 0;
@@ -47,20 +48,117 @@ encode_dname(query_type *q, domain_type *domain)
 	}
 }
 
+#ifdef MTL_MODE_FULL_CODE
+/*
+ * Write the rdata for RRSIG made with MTL, converting between condensed
+ * and full signatures based on client's SigTag data.
+ * Returns 1 if rdata written, 0 if should be written normally, and -1
+ * on error (e.g., SERVFAIL).
+ */
+static int
+encode_rrsig_mtl(query_type *q, rr_type *rr)
+{
+	const uint8_t *sig;
+	uint16_t siglen, covered;
+	size_t header_len;
+	size_t condensed_sig_size = 0;
+	uint64_t leaf_index = 0;
+	rrset_type *apex_rrsigs;
+
+	if (!rr_rrsig_algorithm_mtl(rr) || !rr_rrsig_signature(rr, &sig, &siglen)) {
+		return 0;
+	}
+	/* fixed RRSIG fields + uncompressed signer name */
+	header_len = rr->rdlength - siglen;
+	covered = rr_rrsig_type_covered(rr);
+
+	zone_type* zone = NULL;
+	if (q->zone != NULL) {
+		zone = q->zone;
+	} else if (q->axfr_zone != NULL) {
+		zone = q->axfr_zone;
+	} else {
+		error("Zone type is NULL for query or transfer");
+		return -1;
+	}
+
+	if (covered != TYPE_SOA 
+		&& covered != TYPE_DNSKEY 
+		&& (apex_rrsigs = domain_find_rrset(zone->apex, zone, TYPE_RRSIG))) {
+
+		// convert condensed to full
+		if (val_algo_get_condensed_size(rr, &condensed_sig_size) != 0) {
+			return -1;
+		}
+		buffer_write(q->packet, rr->rdata, header_len);
+
+		// first condensed signature (then full)
+		buffer_write(q->packet, sig, condensed_sig_size);
+		for (uint16_t k = 0; k < apex_rrsigs->rr_count; k++) {
+			rr_type* rrsig = apex_rrsigs->rrs[k];
+			const uint8_t *apex_sig;
+			uint16_t apex_siglen;
+			const uint8_t *signed_ladder;
+			size_t signed_ladder_len;
+
+			if (rrsig->rdlength < 18
+				|| rr_rrsig_type_covered(rrsig) != TYPE_SOA
+				|| !rr_rrsig_algorithm_mtl(rr)
+				|| rr_rrsig_keytag(rrsig) != rr_rrsig_keytag(rr)
+				|| rr_rrsig_algorithm(rrsig) != rr_rrsig_algorithm(rr)
+				|| !rr_rrsig_signature(rrsig, &apex_sig, &apex_siglen)) {
+				continue;
+			}
+			if (val_algo_get_condensed_size(rrsig, &condensed_sig_size) != 0) {
+				return -1;
+			}
+			signed_ladder = apex_sig + condensed_sig_size;
+			signed_ladder_len = apex_siglen - condensed_sig_size;
+			if (val_algo_get_leaf_index_from_condensed(rr, &leaf_index)) {
+				return -1;
+			}
+
+			// If SigTag does not match, make into full signatures
+			if (!val_algo_sigtag_match((uint8_t*) signed_ladder, signed_ladder_len, &q->edns, leaf_index)) {
+				buffer_write(q->packet, signed_ladder, signed_ladder_len);
+			}
+			break;
+		}
+		return 1;
+	} else if (covered == TYPE_SOA || covered == TYPE_DNSKEY) {
+		const uint8_t *signed_ladder;
+		size_t signed_ladder_len;
+		// Add full sig for SOA/DNSKEY
+		if (val_algo_get_condensed_size(rr, &condensed_sig_size) != 0) {
+			return -1;
+		}
+		signed_ladder = sig + condensed_sig_size;
+		signed_ladder_len = siglen - condensed_sig_size;
+		if (val_algo_get_leaf_index_from_condensed(rr, &leaf_index)) {
+			return -1;
+		}
+
+		// Condense if sigtag matches
+		if (val_algo_sigtag_match((uint8_t*) signed_ladder, signed_ladder_len, &q->edns, leaf_index)) {
+			buffer_write(q->packet, rr->rdata, header_len);
+			// Write auth path data
+			buffer_write(q->packet, sig, condensed_sig_size);
+			return 1;
+		}
+	}
+	// Signature added to buffer unchanged if this point is hit.
+	return 0;
+}
+#endif /* MTL_MODE_FULL_CODE concludes */
+
 int
 packet_encode_rr(query_type *q, domain_type *owner, rr_type *rr, uint32_t ttl)
 {
 	size_t truncation_mark;
 	uint16_t rdlength = 0;
 	size_t rdlength_pos;
-	uint16_t j;
-	size_t hstart = 0;
-	size_t hend = 0;
-#ifdef MTL_MODE_FULL_CODE
-	uint16_t hash_size = 0;
-	size_t offset = 0;
-	size_t condensed_sig_size = 0;
-#endif
+	const nsd_type_descriptor_type *descriptor =
+		nsd_type_descriptor(rr->type);
 
 	assert(q);
 	assert(owner);
@@ -72,9 +170,7 @@ packet_encode_rr(query_type *q, domain_type *owner, rr_type *rr, uint32_t ttl)
 	 */
 	truncation_mark = buffer_position(q->packet);
 
-	hstart = buffer_position(q->packet);
 	encode_dname(q, owner);
-	hend = buffer_position(q->packet);	
 	buffer_write_u16(q->packet, rr->type);
 	buffer_write_u16(q->packet, rr->klass);
 	buffer_write_u32(q->packet, ttl);
@@ -83,124 +179,19 @@ packet_encode_rr(query_type *q, domain_type *owner, rr_type *rr, uint32_t ttl)
 	rdlength_pos = buffer_position(q->packet);
 	buffer_skip(q->packet, sizeof(rdlength));
 
-	for (j = 0; j < rr->rdata_count; ++j) {
 #ifdef MTL_MODE_FULL_CODE
-		rrset_type *apex_rrsigs;
-
-		if(rr->type == TYPE_RRSIG
-		&& j == 8 /* The signature data */
-		&& q->edns.mtl_mode_full
-		&& rr_rrsig_type_covered(rr) != TYPE_SOA
-		&& rr_rrsig_type_covered(rr) != TYPE_DNSKEY			
-		&& rr_rrsig_algorithm_mtl(rr)
-		&& q->reply_full == 0
-		&& (apex_rrsigs = domain_find_rrset(
-				q->zone->apex, q->zone, TYPE_RRSIG))) {
-			size_t k;
-
-			// A condensed signature is being turned into a full signature here
-
-			if(val_algo_get_condensed_size(rr, &condensed_sig_size) != 0) {
-				RCODE_SET(q->packet, RCODE_SERVFAIL);
-				return 2;
-			}	
-
-			size_t buffer_start = buffer_position(q->packet);
-			buffer_write_u8(q->packet, 2); /* 2 for condensed signature */
-			/* First the condensed signature */
-			buffer_write(q->packet,
-				rdata_atom_data(rr->rdatas[j])+1,
-				condensed_sig_size-1); // Offset by 1 due to the condensed/full signature byte
-
-			for(k = 0; k < apex_rrsigs->rr_count; k++) {
-				rr_type* rrsig = &apex_rrsigs->rrs[k];
-				uint16_t sibling_count;
-
-				if(rrsig->rdata_count < 9
-				|| rr_rrsig_type_covered(rrsig) != TYPE_SOA
-				|| !rr_rrsig_algorithm_mtl(rr)
-				|| rr_rrsig_keytag(rrsig)!=rr_rrsig_keytag(rr)
-			    || rr_rrsig_algorithm(rrsig)!=rr_rrsig_algorithm(rr))
-					continue;
-
-				if(val_algo_get_condensed_size(rrsig, &condensed_sig_size) != 0) {
-					RCODE_SET(q->packet, RCODE_SERVFAIL);
-					return 2;
-				}	
-				uint8_t* signed_ladder = rdata_atom_data(rrsig->rdatas[8]) + condensed_sig_size;
-				size_t signed_ladder_len = rdata_atom_size(rrsig->rdatas[8]) - condensed_sig_size;
-				uint64_t leaf_index = 0;
-				if(val_algo_get_leaf_index_from_condensed(rr, &leaf_index)) {
-					RCODE_SET(q->packet, RCODE_SERVFAIL);
-					return 2;
-				}
-
-				// If the sigtag does not match then make these signature full signatures	
-				if(!val_algo_sigtag_match(signed_ladder, signed_ladder_len, &q->edns, leaf_index)) {
-					buffer_write(q->packet, signed_ladder, signed_ladder_len);
-					buffer_write_u8_at(q->packet, buffer_start, 1);
-				}
-				break;
-			}
-			if(k == apex_rrsigs->rr_count) {
-			}		
-		} else {
-			if(rr->type == TYPE_RRSIG
-			&& j == 8 /* The signature data */
-			&& q->edns.mtl_mode_full 
-			&& (rr_rrsig_type_covered(rr) == TYPE_SOA
-			    || rr_rrsig_type_covered(rr) == TYPE_DNSKEY)		
-			&& rr_rrsig_algorithm_mtl(rr)) 
-			{	
-				// A full signature is being added to the buffer here for a SOA or DNSKEY.
-				if(val_algo_get_condensed_size(rr, &condensed_sig_size) != 0) {
-					RCODE_SET(q->packet, RCODE_SERVFAIL);
-					return 2;
-				}
-
-				uint8_t* signed_ladder = rdata_atom_data(rr->rdatas[8]) + condensed_sig_size;
-				size_t signed_ladder_len = rdata_atom_size(rr->rdatas[8]) - condensed_sig_size;
-				uint64_t leaf_index = 0;
-				if(val_algo_get_leaf_index_from_condensed(rr, &leaf_index)) {
-					RCODE_SET(q->packet, RCODE_SERVFAIL);
-					return 2;
-				}
-
-				// If the sigtag matches condense these full signatures
-				if(val_algo_sigtag_match(signed_ladder, signed_ladder_len, &q->edns, leaf_index)) {
-					// First the condensed signature byte
-					buffer_write_u8(q->packet, 2);
-					// Then the authentication path
-					buffer_write(q->packet,
-						rdata_atom_data(rr->rdatas[j])+1,
-						condensed_sig_size - 1);  // Offset by 1 due to the condensed/full signature byte					
-					break;
-				}
-				// else is fall through to normal behavior
-			} 
-#endif
-		switch (rdata_atom_wireformat_type(rr->type, j)) {
-		case RDATA_WF_COMPRESSED_DNAME:
-			encode_dname(q, rdata_atom_domain(rr->rdatas[j]));
-			break;
-		case RDATA_WF_UNCOMPRESSED_DNAME:
-		{
-			const dname_type *dname = domain_dname(
-				rdata_atom_domain(rr->rdatas[j]));
-			buffer_write(q->packet,
-				     dname_name(dname), dname->name_size);
-			break;
+	if (rr->type == TYPE_RRSIG) {
+		int mtl = encode_rrsig_mtl(q, rr);
+		if (mtl < 0) {
+			RCODE_SET(q->packet, RCODE_SERVFAIL);
+			return 2;
 		}
-		default:
-			buffer_write(q->packet,
-				     rdata_atom_data(rr->rdatas[j]),
-				     rdata_atom_size(rr->rdatas[j]));
-			break;
+		if (mtl == 0) {
+			descriptor->write_rdata(q, rr);
 		}
-#ifdef MTL_MODE_FULL_CODE
-		}
+	} else // if not above, do baseline descriptor->write_rdata when MTL enabled
 #endif	
-	}
+	descriptor->write_rdata(q, rr);
 
 	if (!query_overflow(q)) {
 		rdlength = (buffer_position(q->packet) - rdlength_pos
@@ -255,8 +246,8 @@ packet_encode_rrset(query_type *query,
 		start = (uint16_t)(round_robin_off++ % rrset->rr_count);
 	else	start = 0;
 	for (i = start; i < rrset->rr_count; ++i) {
-		if (packet_encode_rr(query, owner, &rrset->rrs[i],
-			rrset->rrs[i].ttl)) {
+		if (packet_encode_rr(query, owner, rrset->rrs[i],
+			rrset->rrs[i]->ttl)) {
 			++added;
 		} else {
 			all_added = 0;
@@ -265,8 +256,8 @@ packet_encode_rrset(query_type *query,
 		}
 	}
 	for (i = 0; i < start; ++i) {
-		if (packet_encode_rr(query, owner, &rrset->rrs[i],
-			rrset->rrs[i].ttl)) {
+		if (packet_encode_rr(query, owner, rrset->rrs[i],
+			rrset->rrs[i]->ttl)) {
 			++added;
 		} else {
 			all_added = 0;
@@ -281,12 +272,12 @@ packet_encode_rrset(query_type *query,
 	    (rrsig = domain_find_rrset(owner, rrset->zone, TYPE_RRSIG)))
 	{
 		for (i = 0; i < rrsig->rr_count; ++i) {
-			if (rr_rrsig_type_covered(&rrsig->rrs[i])
+			if (rr_rrsig_type_covered(rrsig->rrs[i])
 			    == rrset_rrtype(rrset))
 			{
 				if (packet_encode_rr(query, owner,
-					&rrsig->rrs[i],
-					rrset_rrtype(rrset)==TYPE_SOA?rrset->rrs[0].ttl:rrsig->rrs[i].ttl))
+					rrsig->rrs[i],
+					rrset_rrtype(rrset)==TYPE_SOA?rrset->rrs[0]->ttl:rrsig->rrs[i]->ttl))
 				{
 					++added;
 				} else {
@@ -371,46 +362,54 @@ rr_type *
 packet_read_rr(region_type *region, domain_table_type *owners,
 	       buffer_type *packet, int question_section)
 {
+	const nsd_type_descriptor_type *descriptor;
 	const dname_type *owner;
-	uint16_t rdlength;
-	ssize_t rdata_count;
-	rdata_atom_type *rdatas;
-	rr_type *result = (rr_type *) region_alloc(region, sizeof(rr_type));
+	struct domain* domain;
+	uint16_t type, class, rdlength;
+	uint32_t ttl;
+	struct rr *rr;
+	int32_t code;
 
 	owner = dname_make_from_packet(region, packet, 1, 1);
 	if (!owner || !buffer_available(packet, 2*sizeof(uint16_t))) {
 		return NULL;
 	}
 
-	result->owner = domain_table_insert(owners, owner);
-	result->type = buffer_read_u16(packet);
-	result->klass = buffer_read_u16(packet);
+	domain = domain_table_insert(owners, owner);
+	type = buffer_read_u16(packet);
+	class = buffer_read_u16(packet);
 
 	if (question_section) {
+		rr_type *result = (rr_type *) region_alloc(region,
+			sizeof(rr_type));
+		result->owner = domain;
+		result->type = type;
+		result->klass = class;
 		result->ttl = 0;
-		result->rdata_count = 0;
-		result->rdatas = NULL;
+		result->rdlength = 0;
 		return result;
 	} else if (!buffer_available(packet, sizeof(uint32_t) + sizeof(uint16_t))) {
 		return NULL;
 	}
 
-	result->ttl = buffer_read_u32(packet);
+	ttl = buffer_read_u32(packet);
 	rdlength = buffer_read_u16(packet);
 
 	if (!buffer_available(packet, rdlength)) {
 		return NULL;
 	}
 
-	rdata_count = rdata_wireformat_to_rdata_atoms(
-		region, owners, result->type, rdlength, packet, &rdatas);
-	if (rdata_count == -1) {
+	descriptor = nsd_type_descriptor(type);
+	code = descriptor->read_rdata(owners, rdlength, packet, &rr);
+	if(code < 0) {
 		return NULL;
 	}
-	result->rdata_count = rdata_count;
-	result->rdatas = rdatas;
+	rr->owner = domain;
+	rr->type = type;
+	rr->klass = class;
+	rr->ttl = ttl;
 
-	return result;
+	return rr;
 }
 
 int packet_read_query_section(buffer_type *packet,

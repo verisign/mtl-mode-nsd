@@ -24,13 +24,104 @@
 #include "xfrd.h"
 #include "xfrd-disk.h"
 #include "util.h"
-#ifdef HAVE_TLS_1_3
+#ifdef HAVE_SSL
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <openssl/x509.h>
+#include <openssl/evp.h>
 #endif
 
-#ifdef HAVE_TLS_1_3
+#ifdef HAVE_SSL
 void log_crypto_err(const char* str); /* in server.c */
+
+/* Extract certificate information for logging */
+void
+get_cert_info(SSL* ssl, region_type* region, char** cert_serial,
+              char** key_id, char** cert_algorithm, char** tls_version)
+{
+    X509* cert = NULL;
+    ASN1_INTEGER* serial = NULL;
+    EVP_PKEY* pkey = NULL;
+    unsigned char key_fingerprint[EVP_MAX_MD_SIZE];
+    unsigned int key_fingerprint_len = 0;
+    const EVP_MD* md = EVP_sha256();
+    const char* pkey_name = NULL;
+    const char* version_name = NULL;
+    int i;
+    char temp_buffer[1024]; /* Temporary buffer for serial number */
+
+    *cert_serial = NULL;
+    *key_id = NULL;
+    *cert_algorithm = NULL;
+    *tls_version = NULL;
+
+#ifdef HAVE_SSL_GET1_PEER_CERTIFICATE
+    cert = SSL_get1_peer_certificate(ssl);
+#else
+    cert = SSL_get_peer_certificate(ssl);
+#endif
+
+    if (!cert) {
+        return;
+    }
+
+    /* Get certificate serial number */
+    serial = X509_get_serialNumber(cert);
+    if (serial) {
+        BIGNUM* bn = ASN1_INTEGER_to_BN(serial, NULL);
+        if (bn) {
+            char* hex_serial = BN_bn2hex(bn);
+            if (hex_serial) {
+                snprintf(temp_buffer, sizeof(temp_buffer), "%s", hex_serial);
+                *cert_serial = region_strdup(region, temp_buffer);
+                OPENSSL_free(hex_serial);
+            }
+            BN_free(bn);
+        }
+    }
+
+    /* Get public key identifier (SHA-256 fingerprint) */
+    if (X509_pubkey_digest(cert, md, key_fingerprint, &key_fingerprint_len) == 1 && key_fingerprint_len >= 8) {
+        size_t id_len = 8; /* Use first 8 bytes as key identifier */
+        char key_id_buffer[17]; /* 8 bytes * 2 hex chars + null terminator */
+        for (i = 0; i < (int)id_len; i++) {
+            snprintf(key_id_buffer + (i * 2), sizeof(key_id_buffer) - (i * 2), "%02x", key_fingerprint[i]);
+        }
+        *key_id = region_strdup(region, key_id_buffer);
+    }
+
+    /* Get certificate algorithm using OpenSSL's native functions */
+    pkey = X509_get_pubkey(cert);
+    if (pkey) {
+#ifdef HAVE_EVP_PKEY_GET0_TYPE_NAME
+        pkey_name = EVP_PKEY_get0_type_name(pkey);
+#else
+        pkey_name = OBJ_nid2sn(EVP_PKEY_type(EVP_PKEY_id(pkey)));
+#endif
+        if (pkey_name) {
+            *cert_algorithm = region_strdup(region, pkey_name);
+        } else {
+            int pkey_type = EVP_PKEY_id(pkey);
+            char algo_buffer[32];
+            snprintf(algo_buffer, sizeof(algo_buffer), "Unknown(%d)", pkey_type);
+            *cert_algorithm = region_strdup(region, algo_buffer);
+        }
+        EVP_PKEY_free(pkey);
+    }
+
+    /* Get TLS version using OpenSSL's native function */
+    version_name = SSL_get_version(ssl);
+    if (version_name) {
+        *tls_version = region_strdup(region, version_name);
+    } else {
+        int version = SSL_version(ssl);
+        char version_buffer[16];
+        snprintf(version_buffer, sizeof(version_buffer), "Unknown(%d)", version);
+        *tls_version = region_strdup(region, version_buffer);
+    }
+
+    X509_free(cert);
+}
 
 static SSL_CTX*
 create_ssl_context()
@@ -230,7 +321,7 @@ void pick_id_values(uint16_t* array, int num, int max)
 	for(j = max-num; j<max; j++) {
 		/* random generate creates from 0..arg-1 */
 		int t;
-		if(j+1 <= 1)
+		if(j < 1)
 			t = 0;
 		else	t = random_generate(j+1);
 		if(!inserted[t]) {
@@ -563,6 +654,23 @@ pipeline_find(struct xfrd_tcp_set* set, xfrd_zone_type* zone)
 	if(r->key.num_unused == 0)
 		return NULL;
 	return r;
+}
+
+void
+tcp_zone_waiting_list_remove(xfrd_zone_type* z)
+{
+	if(z->tcp_waiting) {
+		/* delete from tcp waiting list */
+		if(z->tcp_waiting_prev)
+			z->tcp_waiting_prev->tcp_waiting_next =
+				z->tcp_waiting_next;
+		else xfrd->tcp_set->tcp_waiting_first = z->tcp_waiting_next;
+		if(z->tcp_waiting_next)
+			z->tcp_waiting_next->tcp_waiting_prev =
+				z->tcp_waiting_prev;
+		else xfrd->tcp_set->tcp_waiting_last = z->tcp_waiting_prev;
+		z->tcp_waiting = 0;
+	}
 }
 
 /* remove zone from tcp waiting list */
@@ -1009,6 +1117,8 @@ xfrd_tcp_setup_write_packet(struct xfrd_tcp_pipeline* tp, xfrd_zone_type* zone)
 	struct xfrd_tcp* tcp = tp->tcp_w;
 	assert(zone->tcp_conn != -1);
 	assert(zone->tcp_waiting == 0);
+	/* make sure we have a master to query the xfr request to */
+	assert(zone->master);
 	/* start AXFR or IXFR for the zone */
 	if(zone->soa_disk_acquired == 0 || zone->master->use_axfr_only ||
 		zone->master->ixfr_disabled ||
@@ -1018,6 +1128,9 @@ xfrd_tcp_setup_write_packet(struct xfrd_tcp_pipeline* tp, xfrd_zone_type* zone)
 		DEBUG(DEBUG_XFRD,1, (LOG_INFO, "request full zone transfer "
 						"(AXFR) for %s to %s",
 			zone->apex_str, zone->master->ip_address_spec));
+		VERBOSITY(3, (LOG_INFO, "request full zone transfer "
+						"(AXFR) for %s to %s",
+			zone->apex_str, zone->master->ip_address_spec));
 
 		xfrd_setup_packet(tcp->packet, TYPE_AXFR, CLASS_IN, zone->apex,
 			zone->query_id, NULL);
@@ -1025,6 +1138,9 @@ xfrd_tcp_setup_write_packet(struct xfrd_tcp_pipeline* tp, xfrd_zone_type* zone)
 	} else {
 		int apex_compress = 0;
 		DEBUG(DEBUG_XFRD,1, (LOG_INFO, "request incremental zone "
+						"transfer (IXFR) for %s to %s",
+			zone->apex_str, zone->master->ip_address_spec));
+		VERBOSITY(3, (LOG_INFO, "request incremental zone "
 						"transfer (IXFR) for %s to %s",
 			zone->apex_str, zone->master->ip_address_spec));
 
@@ -1155,8 +1271,8 @@ int conn_write(struct xfrd_tcp* tcp)
 		}
 
 		tcp->total_bytes += sent;
-		if(sent > (ssize_t)sizeof(tcp->msglen))
-			buffer_skip(tcp->packet, sent-sizeof(tcp->msglen));
+		if(tcp->total_bytes > (ssize_t)sizeof(tcp->msglen))
+			buffer_skip(tcp->packet, tcp->total_bytes-sizeof(tcp->msglen));
 		if(tcp->total_bytes < sizeof(tcp->msglen)) {
 			/* incomplete write, resume later */
 			return 0;
@@ -1305,7 +1421,7 @@ conn_read_ssl(struct xfrd_tcp* tcp, SSL* ssl)
 						sizeof(tcp->msglen) - tcp->total_bytes);
 		if (received <= 0) {
 			int err = SSL_get_error(ssl, received);
-			if(err == SSL_ERROR_WANT_READ && errno == EAGAIN) {
+			if(err == SSL_ERROR_WANT_READ) {
 				return 0;
 			}
 			if(err == SSL_ERROR_ZERO_RETURN) {
@@ -1360,6 +1476,9 @@ conn_read_ssl(struct xfrd_tcp* tcp, SSL* ssl)
 
 	if (received <= 0) {
 		int err = SSL_get_error(ssl, received);
+		if(err == SSL_ERROR_WANT_READ) {
+			return 0;
+		}
 		if(err == SSL_ERROR_ZERO_RETURN) {
 			/* EOF */
 			return -1;

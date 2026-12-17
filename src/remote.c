@@ -81,6 +81,11 @@
 #include "difffile.h"
 #include "ipc.h"
 #include "remote.h"
+#include "rdata.h"
+
+#ifdef USE_METRICS
+#include "metrics.h"
+#endif /* USE_METRICS */
 
 #ifdef HAVE_SYS_TYPES_H
 #  include <sys/types.h>
@@ -221,11 +226,6 @@ remote_accept_callback(int fd, short event, void* arg);
 static void
 remote_control_callback(int fd, short event, void* arg);
 
-#ifdef BIND8_STATS
-/* process the statistics and output them */
-static void process_stats(RES* ssl, xfrd_state_type* xfrd, int peek);
-#endif
-
 /** ---- end of private defines ---- **/
 
 #ifdef HAVE_SSL
@@ -247,7 +247,7 @@ log_crypto_err(const char* str)
 
 #ifdef BIND8_STATS
 /** subtract timers and the values do not overflow or become negative */
-static void
+void
 timeval_subtract(struct timeval* d, const struct timeval* end, 
 	const struct timeval* start)
 {
@@ -982,6 +982,10 @@ force_transfer_zone(xfrd_zone_type* zone)
 		xfrd_tcp_release(xfrd->tcp_set, zone);
 	else if(zone->zone_handler.ev_fd != -1)
 		xfrd_udp_release(zone);
+	if(zone->udp_waiting)
+		udp_zone_waiting_list_remove(zone);
+	if(zone->tcp_waiting)
+		tcp_zone_waiting_list_remove(zone);
 	/* pretend we not longer have it and force any
 	 * zone to be downloaded (even same serial, w AXFR) */
 	zone->soa_disk_acquired = 0;
@@ -1043,8 +1047,11 @@ print_zonestatus(RES* ssl, xfrd_state_type* xfrd, struct zone_options* zo)
 			return 0;
 	}
 	if(zone_is_catalog_consumer(zo)) {
-		zone_type* zone = namedb_find_zone(xfrd->nsd->db,
-				(const dname_type*)zo->node.key);
+		uint32_t serial = 0;
+		zone_type* zone = xfrd->nsd->db
+			? namedb_find_zone(xfrd->nsd->db,
+				(const dname_type*)zo->node.key)
+			: NULL;
 		struct xfrd_catalog_consumer_zone* consumer_zone =
 			(struct xfrd_catalog_consumer_zone*)
 			rbtree_search( xfrd->catalog_consumer_zones
@@ -1052,13 +1059,14 @@ print_zonestatus(RES* ssl, xfrd_state_type* xfrd, struct zone_options* zo)
 
 		if(!ssl_printf(ssl, "	catalog: consumer"))
 			return 0;
-		if(zone && zone->soa_rrset && zone->soa_rrset->rrs
-		&& zone->soa_rrset->rrs[0].rdata_count > 2
-		&& rdata_atom_size(zone->soa_rrset->rrs[0].rdatas[2]) ==
-							sizeof(uint32_t)) {
+		if(zone && zone->soa_rrset
+#ifndef PACKED_STRUCTS
+		&& zone->soa_rrset->rrs
+#endif
+		&& retrieve_soa_rdata_serial(zone->soa_rrset->rrs[0],
+			&serial)) {
 			if(!ssl_printf(ssl, " (serial: %u, # members: %zu)\n",
-					read_uint32(rdata_atom_data(
-					zone->soa_rrset->rrs[0].rdatas[2])),
+					serial,
 					  consumer_zone
 					? consumer_zone->member_ids.count : 0))
 				return 0;
@@ -1123,8 +1131,13 @@ print_zonestatus(RES* ssl, xfrd_state_type* xfrd, struct zone_options* zo)
 		return 1;
 	}
 	if(!ssl_printf(ssl, "	state: %s\n",
-		(xz->state == xfrd_zone_ok)?"ok":(
-		(xz->state == xfrd_zone_expired)?"expired":"refreshing")))
+	     xz->state == xfrd_zone_expired                  ? "expired"
+	   : xz->state != xfrd_zone_ok                       ? "refreshing"
+	   : !xz->soa_nsd_acquired || !xz->soa_disk_acquired
+	   || xz->soa_nsd.serial   ==  xz->soa_disk.serial   ? "ok"
+	   : compare_serial( ntohl(xz->soa_nsd.serial)
+	                   , ntohl(xz->soa_disk.serial)) < 0 ? "old-serial"
+	                                                     : "future-serial"))
 		return 0;
 	if(!print_soa_status(ssl, "served-serial", &xz->soa_nsd,
 		xz->soa_nsd_acquired))
@@ -1266,7 +1279,7 @@ static void
 do_stats(RES* ssl, xfrd_state_type* xfrd, int peek)
 {
 #ifdef BIND8_STATS
-	process_stats(ssl, xfrd, peek);
+	process_stats(ssl, NULL, xfrd, peek);
 #else
 	(void)xfrd; (void)peek;
 	(void)ssl_printf(ssl, "error no stats enabled at compile time\n");
@@ -1755,7 +1768,104 @@ add_pat(xfrd_state_type* xfrd, struct pattern_options* p)
 	xfrd_set_reload_now(xfrd);
 }
 
-/** interrupt zones that are using changed or removed patterns */
+/** check if a zone's transfer configuration has actually changed */
+static int
+zone_transfer_config_changed(xfrd_zone_type* xz, struct pattern_options* oldp, struct pattern_options* newp)
+{
+	/* If pattern doesn't exist in new config, we must interrupt */
+	if(!newp) {
+		VERBOSITY(1, (LOG_INFO, "zone %s: pattern removed, interrupting transfer", 
+			xz->zone_options->name));
+		return 1;
+	}
+	
+	/* Check if request_xfr ACL list has changed */
+	/* This also tests for TSIG key name changes. */
+	if(!acl_list_equal(oldp->request_xfr, newp->request_xfr)) {
+		VERBOSITY(1, (LOG_INFO, "zone %s: request_xfr ACL changed, interrupting transfer", 
+			xz->zone_options->name));
+		return 1;
+	}
+	
+	/* Check if other transfer-related settings have changed */
+	if(oldp->size_limit_xfr != newp->size_limit_xfr) {
+		VERBOSITY(1, (LOG_INFO, "zone %s: size_limit_xfr changed, interrupting transfer", 
+			xz->zone_options->name));
+		return 1;
+	}
+	
+	if(oldp->allow_axfr_fallback != newp->allow_axfr_fallback) {
+		VERBOSITY(1, (LOG_INFO, "zone %s: allow_axfr_fallback changed, interrupting transfer", 
+			xz->zone_options->name));
+		return 1;
+	}
+	
+	if(oldp->max_refresh_time != newp->max_refresh_time) {
+		VERBOSITY(1, (LOG_INFO, "zone %s: max_refresh_time changed, interrupting transfer", 
+			xz->zone_options->name));
+		return 1;
+	}
+	
+	if(oldp->min_refresh_time != newp->min_refresh_time) {
+		VERBOSITY(1, (LOG_INFO, "zone %s: min_refresh_time changed, interrupting transfer", 
+			xz->zone_options->name));
+		return 1;
+	}
+	
+	if(oldp->max_retry_time != newp->max_retry_time) {
+		VERBOSITY(1, (LOG_INFO, "zone %s: max_retry_time changed, interrupting transfer", 
+			xz->zone_options->name));
+		return 1;
+	}
+	
+	if(oldp->min_retry_time != newp->min_retry_time) {
+		VERBOSITY(1, (LOG_INFO, "zone %s: min_retry_time changed, interrupting transfer", 
+			xz->zone_options->name));
+		return 1;
+	}
+	
+	if(oldp->min_expire_time != newp->min_expire_time) {
+		VERBOSITY(1, (LOG_INFO, "zone %s: min_expire_time changed, interrupting transfer", 
+			xz->zone_options->name));
+		return 1;
+	}
+
+	/* No significant changes detected */
+	/* Suppress logging when no changes detected to reduce log noise */
+	return 0;
+}
+
+/** check if a zone's notify configuration has actually changed */
+static int
+zone_notify_config_changed(struct notify_zone* nz, struct pattern_options* oldp, struct pattern_options* newp)
+{
+	/* If pattern doesn't exist in new config, we must interrupt */
+	if(!newp) {
+		VERBOSITY(1, (LOG_INFO, "notify zone %s: pattern removed, interrupting notify", 
+			nz->options->name));
+		return 1;
+	}
+	
+	/* Check if notify ACL list has changed */
+	/* This also tests for TSIG key name changes. */
+	if(!acl_list_equal(oldp->notify, newp->notify)) {
+		VERBOSITY(1, (LOG_INFO, "notify zone %s: notify ACL changed, interrupting notify", 
+			nz->options->name));
+		return 1;
+	}
+	
+	/* Check if notify-related settings have changed */
+	if(oldp->notify_retry != newp->notify_retry) {
+		VERBOSITY(1, (LOG_INFO, "notify zone %s: notify_retry changed, interrupting notify", 
+			nz->options->name));
+		return 1;
+	}
+
+	/* No significant changes detected */
+	/* Suppress logging when no changes detected to reduce log noise */
+	return 0;
+}
+
 static void
 repat_interrupt_zones(xfrd_state_type* xfrd, struct nsd_options* newopt)
 {
@@ -1769,14 +1879,27 @@ repat_interrupt_zones(xfrd_state_type* xfrd, struct nsd_options* newopt)
 		struct pattern_options* oldp = xz->zone_options->pattern;
 		struct pattern_options* newp = pattern_options_find(newopt,
 			oldp->pname);
-		if(!newp || !acl_list_equal(oldp->request_xfr,
-			newp->request_xfr)) {
+		
+		/* Only interrupt if the zone's transfer configuration has actually changed */
+		if(zone_transfer_config_changed(xz, oldp, newp)) {
 			/* interrupt transfer */
 			if(xz->tcp_conn != -1) {
 				xfrd_tcp_release(xfrd->tcp_set, xz);
 				xfrd_set_refresh_now(xz);
 			} else if(xz->zone_handler.ev_fd != -1) {
 				xfrd_udp_release(xz);
+				xfrd_set_refresh_now(xz);
+			}
+			if(xz->udp_waiting) {
+				log_msg(LOG_INFO, "udp_waiting for %s",
+					xz->apex_str);
+				udp_zone_waiting_list_remove(xz);
+				xfrd_set_refresh_now(xz);
+			}
+			if(xz->tcp_waiting) {
+				log_msg(LOG_INFO, "tcp_waiting for %s",
+					xz->apex_str);
+				tcp_zone_waiting_list_remove(xz);
 				xfrd_set_refresh_now(xz);
 			}
 			xz->master = 0;
@@ -1793,7 +1916,9 @@ repat_interrupt_zones(xfrd_state_type* xfrd, struct nsd_options* newopt)
 		struct pattern_options* oldp = nz->options->pattern;
 		struct pattern_options* newp = pattern_options_find(newopt,
 			oldp->pname);
-		if(!newp || !acl_list_equal(oldp->notify, newp->notify)) {
+		
+		/* Only interrupt if the zone's notify configuration has actually changed */
+		if(zone_notify_config_changed(nz, oldp, newp)) {
 			/* interrupt notify */
 			if(nz->notify_send_enable) {
 				notify_disable(nz);
@@ -1886,7 +2011,7 @@ repat_patterns(xfrd_state_type* xfrd, struct nsd_options* newopt)
 				const dname_type* dname =
 					parse_implicit_name(xfrd, p->pname);
 				if (dname) {
-					if (newstate & REPAT_SLAVE) {
+					if ((newstate & REPAT_SLAVE)) {
 						struct zone_options* zopt =
 							zone_options_find(
 							oldopt, dname);
@@ -1894,11 +2019,11 @@ repat_patterns(xfrd_state_type* xfrd, struct nsd_options* newopt)
 							xfrd_init_slave_zone(
 								xfrd, zopt);
 						}
-					} else if (newstate & REPAT_MASTER) {
+					} else if ((newstate & REPAT_MASTER)) {
 						xfrd_del_slave_zone(xfrd,
 							dname);
 					}
-					if (newstate & REPAT_CATALOG_CONSUMER) {
+					if ((newstate & REPAT_CATALOG_CONSUMER)) {
 						struct zone_options* zopt =
 							zone_options_find(
 							oldopt, dname);
@@ -1906,7 +2031,7 @@ repat_patterns(xfrd_state_type* xfrd, struct nsd_options* newopt)
 							xfrd_init_catalog_consumer_zone(
 								xfrd, zopt);
 						}
-					} else if (newstate & REPAT_CATALOG_CONSUMER_DEINIT) {
+					} else if ((newstate & REPAT_CATALOG_CONSUMER_DEINIT)) {
 						xfrd_deinit_catalog_consumer_zone(
 								xfrd, dname);
 					}
@@ -1928,19 +2053,19 @@ repat_patterns(xfrd_state_type* xfrd, struct nsd_options* newopt)
 		RBTREE_FOR(zone_opt, struct zone_options*, oldopt->zone_options) {
 			struct pattern_options* oldp = zone_opt->pattern;
 			if (!oldp->implicit) {
-				if (oldp->xfrd_flags & REPAT_SLAVE) {
+				if ((oldp->xfrd_flags & REPAT_SLAVE)) {
 					/* xfrd needs stable reference so get
 					 * it from the oldopt(modified) tree */
 					xfrd_init_slave_zone(xfrd, zone_opt);
-				} else if (oldp->xfrd_flags & REPAT_MASTER) {
+				} else if ((oldp->xfrd_flags & REPAT_MASTER)) {
 					xfrd_del_slave_zone(xfrd,
 						(const dname_type*)
 						zone_opt->node.key);
 				}
-				if (oldp->xfrd_flags & REPAT_CATALOG_CONSUMER) {
+				if ((oldp->xfrd_flags & REPAT_CATALOG_CONSUMER)) {
 					xfrd_init_catalog_consumer_zone(xfrd,
 							zone_opt);
-				} else if (oldp->xfrd_flags & REPAT_CATALOG_CONSUMER_DEINIT) {
+				} else if ((oldp->xfrd_flags & REPAT_CATALOG_CONSUMER_DEINIT)) {
 					xfrd_deinit_catalog_consumer_zone(xfrd,
 						(const dname_type*)
 						zone_opt->node.key);
@@ -2049,6 +2174,7 @@ do_repattern(RES* ssl, xfrd_state_type* xfrd)
 	region_type* region = region_create(xalloc, free);
 	struct nsd_options* opt;
 	const char* cfgfile = xfrd->nsd->options->configfile;
+	int reload_needed_before = xfrd->need_to_send_reload;
 
 	/* check chroot and configfile, if possible to reread */
 	if(xfrd->nsd->chrootdir) {
@@ -2079,6 +2205,13 @@ do_repattern(RES* ssl, xfrd_state_type* xfrd)
 	repat_patterns(xfrd, opt);
 	repat_options(xfrd, opt);
 	zonestat_inc_ifneeded(xfrd);
+	
+	/* Check if any changes were actually made by comparing reload state */
+	if(xfrd->need_to_send_reload == reload_needed_before) {
+		(void)ssl_printf(ssl, "reconfig completed: no changes detected\n");
+	} else {
+		(void)ssl_printf(ssl, "reconfig completed: changes applied\n");
+	}
 	send_ok(ssl);
 	region_destroy(region);
 }
@@ -2292,6 +2425,7 @@ do_assoc_tsig(RES* ssl, xfrd_state_type* xfrd, char* arg)
 	char* arg2 = NULL;
 	struct zone_options* zone;
 	struct key_options* key_opt;
+	struct xfrd_zone* xzone;
 
 	if(*arg == '\0') {
 		(void)ssl_printf(ssl, "error: missing argument (zonename)\n");
@@ -2312,6 +2446,23 @@ do_assoc_tsig(RES* ssl, xfrd_state_type* xfrd, char* arg)
 	if(!key_opt) {
 		(void)ssl_printf(ssl, "error: key: %s does not exist\n", arg2);
 		return;
+	}
+
+	/* Abort any in-flight transfer for this zone before mutating its ACL
+	 * so that xfr->tsig stays consistent with zone->master->key_options. */
+	xzone = xfrd_find_zone(xfrd, (dname_type*)zone->node.key);
+	if(xzone && xzone->tcp_conn != -1) {
+		xfrd_tcp_release(xfrd->tcp_set, xzone);
+		/* probe the current target again, if possible. */
+		if(xzone->next_master == -1)
+			xzone->next_master = xzone->master_num;
+		xfrd_set_refresh_now(xzone);
+	} else if(xzone && xzone->zone_handler.ev_fd != -1) {
+		/* Also UDP can use the TSIG for signature. */
+		xfrd_udp_release(xzone);
+		if(xzone->next_master == -1)
+			xzone->next_master = xzone->master_num;
+		xfrd_set_refresh_now(xzone);
 	}
 
 	zopt_set_acl_to_tsig(zone->pattern->allow_notify, region, arg2,
@@ -2361,11 +2512,21 @@ do_del_tsig(RES* ssl, xfrd_state_type* xfrd, char* arg) {
 	}
 	RBTREE_FOR(zone, struct zone_options*, xfrd->nsd->options->zone_options)
 	{
+		xfrd_zone_type* xzone;
 		if(acl_contains_tsig_key(zone->pattern->allow_notify, arg) ||
 		   acl_contains_tsig_key(zone->pattern->notify, arg) ||
 		   acl_contains_tsig_key(zone->pattern->request_xfr, arg) ||
 		   acl_contains_tsig_key(zone->pattern->provide_xfr, arg) ||
 		   acl_contains_tsig_key(zone->pattern->allow_query, arg)) {
+			if(!ssl_printf(ssl, "zone %s uses key %s\n",
+				zone->name, arg))
+				return;
+			used_key = 1;
+			break;
+		}
+		xzone = xfrd_find_zone(xfrd, (dname_type*)zone->node.key);
+		if(xzone && xzone->latest_xfr &&
+			xzone->latest_xfr->tsig.key == key_opt->tsig_key) {
 			if(!ssl_printf(ssl, "zone %s uses key %s\n",
 				zone->name, arg))
 				return;
@@ -2723,8 +2884,17 @@ handle_req(struct daemon_remote* rc, struct rc_state* s, RES* res)
 		(void)ssl_printf(res, "error version mismatch\n");
 		return;
 	}
-	/* always log control commands */
-	VERBOSITY(0, (LOG_INFO, "control cmd: %s", buf));
+	/* always log control command 'verbosity', others at 2, so
+	 * they can be squelched if needed. */
+	if(verbosity < 2) {
+		/* only the 'verbosity' command. */
+		if(strncmp(skipwhite(buf), "verbosity", 9) == 0) {
+			VERBOSITY(0, (LOG_INFO, "control cmd: %s", buf));
+		}
+	} else {
+		/* always log every control command. */
+		VERBOSITY(2, (LOG_INFO, "control cmd: %s", buf));
+	}
 
 	/* figure out what to do */
 	execute_cmd(rc, res, buf);
@@ -2843,7 +3013,7 @@ remote_control_callback(int fd, short event, void* arg)
 }
 
 #ifdef BIND8_STATS
-static const char*
+const char*
 opcode2str(int o)
 {
 	switch(o) {
@@ -2991,9 +3161,9 @@ resize_zonestat(xfrd_state_type* xfrd, size_t num)
 	xfrd->zonestat_clear_num = num;
 }
 
-static void
-zonestat_print(RES* ssl, xfrd_state_type* xfrd, int clear,
-	struct nsdst** zonestats)
+void
+zonestat_print(RES *ssl, struct evbuffer *evbuf, xfrd_state_type *xfrd,
+               int clear, struct nsdst **zonestats)
 {
 	struct zonestatname* n;
 	struct nsdst stat0, stat1;
@@ -3035,11 +3205,21 @@ zonestat_print(RES* ssl, xfrd_state_type* xfrd, int clear,
 		}
 
 		/* stat0 contains the details that we want to print */
-		if(!ssl_printf(ssl, "%s%snum.queries=%lu\n", name, ".",
-			(unsigned long)(stat0.qudp + stat0.qudp6 + stat0.ctcp +
-				stat0.ctcp6 + stat0.ctls + stat0.ctls6)))
-			return;
-		print_stat_block(ssl, name, ".", &stat0);
+		if (ssl) {
+			if(!ssl_printf(ssl, "%s%snum.queries=%lu\n", name, ".",
+				(unsigned long)(stat0.qudp + stat0.qudp6 + stat0.ctcp +
+					stat0.ctcp6 + stat0.ctls + stat0.ctls6)))
+				return;
+			print_stat_block(ssl, name, ".", &stat0);
+		}
+
+#ifdef USE_METRICS
+		if (evbuf) {
+			metrics_zonestat_print_one(evbuf, name, &stat0);
+		}
+#else
+		(void)evbuf;
+#endif /* USE_METRICS */
 	}
 }
 #endif /* USE_ZONE_STATS */
@@ -3099,16 +3279,14 @@ print_stats(RES* ssl, xfrd_state_type* xfrd, struct timeval* now, int clear,
 	if(!ssl_printf(ssl, "zone.slave=%lu\n", (unsigned long)xfrd->zones->count))
 		return;
 #ifdef USE_ZONE_STATS
-	zonestat_print(ssl, xfrd, clear, zonestats); /* per-zone statistics */
+	zonestat_print(ssl, NULL, xfrd, clear, zonestats); /* per-zone statistics */
 #else
 	(void)clear; (void)zonestats;
 #endif
 }
 
-/* allocate stats temp arrays, for taking a coherent snapshot of the
- * statistics values at that time. */
-static void
-process_stats_alloc(xfrd_state_type* xfrd, struct nsdst** stats,
+void
+process_stats_alloc(struct xfrd_state* xfrd, struct nsdst** stats,
 	struct nsdst** zonestats)
 {
 	*stats = xmallocarray(xfrd->nsd->child_count*2, sizeof(struct nsdst));
@@ -3120,9 +3298,8 @@ process_stats_alloc(xfrd_state_type* xfrd, struct nsdst** stats,
 #endif
 }
 
-/* grab a copy of the statistics, at this particular time. */
-static void
-process_stats_grab(xfrd_state_type* xfrd, struct timeval* stattime,
+void
+process_stats_grab(struct xfrd_state* xfrd, struct timeval* stattime,
 	struct nsdst* stats, struct nsdst** zonestats)
 {
 	if(gettimeofday(stattime, NULL) == -1)
@@ -3139,14 +3316,24 @@ process_stats_grab(xfrd_state_type* xfrd, struct timeval* stattime,
 #endif
 }
 
-/* add the old and new processes stat values into the first part of the
- * array of stats */
-static void
-process_stats_add_old_new(xfrd_state_type* xfrd, struct nsdst* stats)
+void
+process_stats_add_old_new(struct xfrd_state* xfrd, struct nsdst* stats)
 {
 	size_t i;
 	uint64_t dbd = stats[0].db_disk;
 	uint64_t dbm = stats[0].db_mem;
+	stc_type count1, count2;
+
+	/* Pick up the latest database memory use value. */
+	count1 = stats[0].reloadcount;
+	count2 = stats[xfrd->nsd->child_count+0].reloadcount;
+	/* This comparison allows roll over, the check is count2 > count1. */
+	if((count2 > count1 && count2-count1 < 0xffff) ||
+	   (count2 < count1 && count1-count2 > 0xffff)) {
+		dbd = stats[xfrd->nsd->child_count+0].db_disk;
+		dbm = stats[xfrd->nsd->child_count+0].db_mem;
+	}
+
 	/* The old and new server processes have separate stat blocks,
 	 * and these are added up together. This results in the statistics
 	 * values per server-child. The reload task briefly forks both
@@ -3158,9 +3345,8 @@ process_stats_add_old_new(xfrd_state_type* xfrd, struct nsdst* stats)
 	stats[0].db_mem = dbm;
 }
 
-/* manage clearing of stats, a cumulative count of cleared statistics */
-static void
-process_stats_manage_clear(xfrd_state_type* xfrd, struct nsdst* stats,
+void
+process_stats_manage_clear(struct xfrd_state* xfrd, struct nsdst* stats,
 	int peek)
 {
 	struct nsdst st;
@@ -3189,9 +3375,8 @@ process_stats_manage_clear(xfrd_state_type* xfrd, struct nsdst* stats,
 	}
 }
 
-/* add up the statistics to get the total over the server children. */
-static void
-process_stats_add_total(xfrd_state_type* xfrd, struct nsdst* total,
+void
+process_stats_add_total(struct xfrd_state* xfrd, struct nsdst* total,
 	struct nsdst* stats)
 {
 	size_t i;
@@ -3208,19 +3393,39 @@ process_stats_add_total(xfrd_state_type* xfrd, struct nsdst* total,
 	}
 }
 
-/* process the statistics and output them */
-static void
-process_stats(RES* ssl, xfrd_state_type* xfrd, int peek)
+void
+process_stats(RES* ssl, struct evbuffer *evbuf, struct xfrd_state* xfrd, int peek)
 {
 	struct timeval stattime;
 	struct nsdst* stats, *zonestats[2], total;
+
+	/* it only really makes sense for one to be used at a time and would
+	 * otherwise cause issues if peek is zero */
+	assert((ssl && !evbuf) || (!ssl && evbuf));
 
 	process_stats_alloc(xfrd, &stats, zonestats);
 	process_stats_grab(xfrd, &stattime, stats, zonestats);
 	process_stats_add_old_new(xfrd, stats);
 	process_stats_manage_clear(xfrd, stats, peek);
 	process_stats_add_total(xfrd, &total, stats);
-	print_stats(ssl, xfrd, &stattime, !peek, &total, zonestats);
+	if (ssl) {
+		print_stats(ssl, xfrd, &stattime, !peek, &total, zonestats);
+	}
+#ifdef USE_METRICS
+	if (evbuf) {
+		if (xfrd->nsd->options->control_enable) {
+			/* only pass in rc->stats_time if remote-conrol is enabled,
+			 * otherwise stats_time is uninitialized */
+			metrics_print_stats(evbuf, xfrd, &stattime, !peek, &total, zonestats,
+			                    &xfrd->nsd->rc->stats_time);
+		} else {
+			metrics_print_stats(evbuf, xfrd, &stattime, !peek, &total, zonestats,
+			                    NULL);
+		}
+	}
+#else
+	(void)evbuf;
+#endif /* USE_METRICS */
 	if(!peek) {
 		xfrd->nsd->rc->stats_time = stattime;
 	}
@@ -3276,7 +3481,7 @@ create_local_accept_sock(const char *path, int* noproto)
 		goto err;
 	}
 
-	if (listen(s, TCP_BACKLOG) == -1) {
+	if (listen(s, nsd.options->tcp_listen_queue) == -1) {
 		log_msg(LOG_ERR, "can't listen: %s", strerror(errno));
 		goto err;
 	}

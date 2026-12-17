@@ -55,7 +55,6 @@ static void edns_opt_sigtag_signal(CuTest *tc)
 		
 		edns_init_record(&edns);
 		buffer_create_from(&packet, &signal_data[0], signal_data_len);
-		query.reply_full = 0xaa;
 
 		CuAssert(tc, "EDNS SIGTAG Test - Parse signal record", edns_parse_record(&edns, &packet, &query, NULL) == 1);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field status", edns.status == EDNS_OK);
@@ -63,7 +62,6 @@ static void edns_opt_sigtag_signal(CuTest *tc)
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field cookie len", edns.cookie_status == COOKIE_NOT_PRESENT);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field cookie sttus", edns.cookie_len == 0);		
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field dnssec ok", edns.dnssec_ok == 0x00);
-		CuAssert(tc, "EDNS SIGTAG Test - Query field reply full", query.reply_full == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name", edns.sigtag_enabled == 1);
 		for(int i=0; i<MAX_SIG_TAGS; i++) {
 			CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", edns.sigtags_list[i].sid_length == 0);		
@@ -93,11 +91,9 @@ static void edns_opt_sigtag_signal_extra_data(CuTest *tc)
 		size_t signal_data_len = 23;
 		edns_init_record(&edns);
 		buffer_create_from(&packet, &signal_data[0], signal_data_len);
-		query.reply_full = 0xaa;
 
 		CuAssert(tc, "EDNS SIGTAG Test - Parse signal record", edns_parse_record(&edns, &packet, &query, NULL) == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field status", edns.status == EDNS_ERROR);
-		CuAssert(tc, "EDNS SIGTAG Test - Query field reply full", query.reply_full == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name", edns.sigtag_enabled == 0);
 		for(int i=0; i<MAX_SIG_TAGS; i++) {
 			CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", edns.sigtags_list[i].sid_length == 0);		
@@ -132,7 +128,6 @@ static void edns_opt_sigtag_one_record(CuTest *tc)
 		
 		edns_init_record(&edns);
 		buffer_create_from(&packet, &option_data[0], option_data_len);
-		query.reply_full = 0xaa;
 
 		CuAssert(tc, "EDNS SIGTAG Test - Parse signal record", edns_parse_record(&edns, &packet, &query, NULL) == 1);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field status", edns.status == EDNS_OK);
@@ -140,7 +135,6 @@ static void edns_opt_sigtag_one_record(CuTest *tc)
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field cookie len", edns.cookie_status == COOKIE_NOT_PRESENT);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field cookie sttus", edns.cookie_len == 0);		
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field dnssec ok", edns.dnssec_ok == 0x00);
-		CuAssert(tc, "EDNS SIGTAG Test - Query field reply full", query.reply_full == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name", edns.sigtag_enabled == 1);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", edns.sigtags_list[0].sid_length == 32);		
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", memcmp(edns.sigtags_list[0].sid, &option_data[15], 32) == 0);		
@@ -179,11 +173,9 @@ static void edns_opt_sigtag_one_record_extra_data(CuTest *tc)
 		
 		edns_init_record(&edns);
 		buffer_create_from(&packet, &option_data[0], option_data_len);
-		query.reply_full = 0xaa;
 
 		CuAssert(tc, "EDNS SIGTAG Test - Parse signal record", edns_parse_record(&edns, &packet, &query, NULL) == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field status", edns.status == EDNS_ERROR);
-		CuAssert(tc, "EDNS SIGTAG Test - Query field reply full", query.reply_full == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name", edns.sigtag_enabled == 0);
 		for(int i=0; i<MAX_SIG_TAGS; i++) {
 			CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", edns.sigtags_list[i].sid_length == 0);		
@@ -223,7 +215,6 @@ static void edns_opt_sigtag_multiple_record(CuTest *tc)
 		
 		edns_init_record(&edns);
 		buffer_create_from(&packet, &option_data[0], option_data_len);
-		query.reply_full = 0xaa;
 
 		CuAssert(tc, "EDNS SIGTAG Test - Parse signal record", edns_parse_record(&edns, &packet, &query, NULL) == 1);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field status", edns.status == EDNS_OK);
@@ -231,7 +222,6 @@ static void edns_opt_sigtag_multiple_record(CuTest *tc)
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field cookie len", edns.cookie_status == COOKIE_NOT_PRESENT);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field cookie sttus", edns.cookie_len == 0);		
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field dnssec ok", edns.dnssec_ok == 0x00);
-		CuAssert(tc, "EDNS SIGTAG Test - Query field reply full", query.reply_full == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name", edns.sigtag_enabled == 1);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", edns.sigtags_list[0].sid_length == 32);		
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", memcmp(edns.sigtags_list[0].sid, &option_data[15], 32) == 0);		
@@ -277,11 +267,9 @@ static void edns_opt_sigtag_multiple_record_extra_data(CuTest *tc)
 		
 		edns_init_record(&edns);
 		buffer_create_from(&packet, &option_data[0], option_data_len);
-		query.reply_full = 0xaa;
 
 		CuAssert(tc, "EDNS SIGTAG Test - Parse signal record", edns_parse_record(&edns, &packet, &query, NULL) == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field status", edns.status == EDNS_ERROR);
-		CuAssert(tc, "EDNS SIGTAG Test - Query field reply full", query.reply_full == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name", edns.sigtag_enabled == 0);
 		for(int i=0; i<MAX_SIG_TAGS; i++) {
 			CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", edns.sigtags_list[i].sid_length == 0);		
@@ -324,7 +312,6 @@ static void edns_opt_sigtag_multiple_record_mutiple_option(CuTest *tc)
 		
 		edns_init_record(&edns);
 		buffer_create_from(&packet, &option_data[0], option_data_len);
-		query.reply_full = 0xaa;
 		nsd.do_answer_cookie = 1;
 
 		CuAssert(tc, "EDNS SIGTAG Test - Parse signal record", edns_parse_record(&edns, &packet, &query, &nsd) == 1);
@@ -332,7 +319,6 @@ static void edns_opt_sigtag_multiple_record_mutiple_option(CuTest *tc)
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field cookie len", edns.cookie_status == COOKIE_INVALID);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field cookie sttus", edns.cookie_len == 8);		
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field dnssec ok", edns.dnssec_ok == 0x00);
-		CuAssert(tc, "EDNS SIGTAG Test - Query field reply full", query.reply_full == 0);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name", edns.sigtag_enabled == 1);
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", edns.sigtags_list[0].sid_length == 32);		
 		CuAssert(tc, "EDNS SIGTAG Test - EDNS field sig_name_list", memcmp(edns.sigtags_list[0].sid, &option_data[15], 32) == 0);		

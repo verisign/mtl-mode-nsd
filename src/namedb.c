@@ -83,8 +83,7 @@ allocate_domain_nsec3(domain_table_type* table, domain_type* result)
 }
 #endif /* NSEC3 */
 
-/** make the domain last in the numlist, changes numbers of domains */
-static void
+void
 numlist_make_last(domain_table_type* table, domain_type* domain)
 {
 	uint32_t sw;
@@ -124,8 +123,7 @@ numlist_make_last(domain_table_type* table, domain_type* domain)
 	table->numlist_last = domain;
 }
 
-/** pop the biggest domain off the numlist */
-static domain_type*
+domain_type*
 numlist_pop_last(domain_table_type* table)
 {
 	domain_type* d = table->numlist_last;
@@ -164,7 +162,7 @@ int domain_is_prehash(domain_table_type* table, domain_type* domain)
 void
 zone_del_domain_in_hash_tree(rbtree_type* tree, rbnode_type* node)
 {
-	if(!node->key)
+	if(!node->key || !tree)
 		return;
 	rbtree_delete(tree, node->key);
 	/* note that domain is no longer in the tree */
@@ -230,20 +228,36 @@ do_deldomain(namedb_type* db, domain_type* domain)
 
 	/* see if nsec3-nodes are used */
 	if(domain->nsec3) {
-		if(domain->nsec3->nsec3_node.key)
-			zone_del_domain_in_hash_tree(nsec3_tree_zone(db, domain)
-				->nsec3tree, &domain->nsec3->nsec3_node);
-		if(domain->nsec3->hash_wc) {
-			if(domain->nsec3->hash_wc->hash.node.key)
-				zone_del_domain_in_hash_tree(nsec3_tree_zone(db, domain)
-					->hashtree, &domain->nsec3->hash_wc->hash.node);
-			if(domain->nsec3->hash_wc->wc.node.key)
-				zone_del_domain_in_hash_tree(nsec3_tree_zone(db, domain)
-					->wchashtree, &domain->nsec3->hash_wc->wc.node);
+		if(domain->nsec3->nsec3_node.key) {
+			zone_type* nsec3zone = nsec3_tree_zone(db, domain);
+			if(nsec3zone)
+				zone_del_domain_in_hash_tree(
+					nsec3zone->nsec3tree,
+					&domain->nsec3->nsec3_node);
 		}
-		if(domain->nsec3->ds_parent_hash && domain->nsec3->ds_parent_hash->node.key)
-			zone_del_domain_in_hash_tree(nsec3_tree_dszone(db, domain)
-				->dshashtree, &domain->nsec3->ds_parent_hash->node);
+		if(domain->nsec3->hash_wc) {
+			if(domain->nsec3->hash_wc->hash.node.key) {
+				zone_type* hzone = nsec3_tree_zone(db, domain);
+				if(hzone)
+					zone_del_domain_in_hash_tree(
+						hzone->hashtree,
+						&domain->nsec3->hash_wc->hash.node);
+			}
+			if(domain->nsec3->hash_wc->wc.node.key) {
+				zone_type* wczone = nsec3_tree_zone(db, domain);
+				if(wczone)
+					zone_del_domain_in_hash_tree(
+						wczone->wchashtree,
+						&domain->nsec3->hash_wc->wc.node);
+			}
+		}
+		if(domain->nsec3->ds_parent_hash && domain->nsec3->ds_parent_hash->node.key) {
+			zone_type* dszone = nsec3_tree_dszone(db, domain);
+			if(dszone)
+				zone_del_domain_in_hash_tree(
+					dszone->dshashtree,
+					&domain->nsec3->ds_parent_hash->node);
+		}
 		if(domain->nsec3->hash_wc) {
 			region_recycle(db->domains->region,
 				domain->nsec3->hash_wc,
@@ -308,7 +322,10 @@ void zone_add_domain_in_hash_tree(region_type* region, rbtree_type** tree,
 		return;
 	memset(node, 0, sizeof(rbnode_type));
 	node->key = domain;
-	rbtree_insert(*tree, node);
+	if(!rbtree_insert(*tree, node)) {
+		/* collision: clear key to prevent null content key in node. */
+		node->key = NULL;
+	}
 }
 
 domain_table_type *
@@ -543,6 +560,24 @@ domain_find_any_rrset(domain_type* domain, zone_type* zone)
 	return NULL;
 }
 
+rrset_type *
+domain_find_rrset_and_prev(domain_type* domain, zone_type* zone, uint16_t type,
+	rrset_type** prev)
+{
+	rrset_type* result = domain->rrsets, *prevp = NULL;
+
+	while (result) {
+		if (result->zone == zone && rrset_rrtype(result) == type) {
+			*prev = prevp;
+			return result;
+		}
+		prevp = result;
+		result = result->next;
+	}
+	*prev = NULL;
+	return NULL;
+}
+
 zone_type *
 domain_find_zone(namedb_type* db, domain_type* domain)
 {
@@ -651,11 +686,11 @@ zone_is_secure(zone_type* zone)
 uint16_t
 rr_rrsig_type_covered(rr_type* rr)
 {
+	uint16_t type;
 	assert(rr->type == TYPE_RRSIG);
-	assert(rr->rdata_count > 0);
-	assert(rdata_atom_size(rr->rdatas[0]) == sizeof(uint16_t));
-
-	return ntohs(* (uint16_t *) rdata_atom_data(rr->rdatas[0]));
+	assert(rr->rdlength > 2);
+	memcpy(&type, rr->rdata, sizeof(type));
+	return ntohs(type);
 }
 
 #ifdef MTL_MODE_FULL_CODE
@@ -663,15 +698,15 @@ uint8_t
 rr_rrsig_algorithm(rr_type* rr)
 {
 	assert(rr->type == TYPE_RRSIG);
-	assert(rr->rdata_count > 1);
-	assert(rdata_atom_size(rr->rdatas[1]) == sizeof(uint8_t));
-
-	return *(uint8_t*)rdata_atom_data(rr->rdatas[1]);
+	assert(rr->rdlength > 2);
+	return rr->rdata[2];
 }
 
 uint8_t rr_rrsig_algorithm_mtl(rr_type* rr) {
 	uint8_t algo_id = 0;
-
+	if (rr->type != TYPE_RRSIG || rr->rdlength <= 2)
+		return algo_id;
+	
 	algo_id = rr_rrsig_algorithm(rr);
 	return val_algo_is_mtl(algo_id);
 }
@@ -679,11 +714,31 @@ uint8_t rr_rrsig_algorithm_mtl(rr_type* rr) {
 uint16_t
 rr_rrsig_keytag(rr_type* rr)
 {
+	uint16_t keytag;
 	assert(rr->type == TYPE_RRSIG);
-	assert(rr->rdata_count > 6);
-	assert(rdata_atom_size(rr->rdatas[6]) == sizeof(uint16_t));
+	assert(rr->rdlength >= 18);
+	memcpy(&keytag, rr->rdata+16, sizeof(keytag));
+	return ntohs(keytag);
+}
 
-	return *(uint16_t*)rdata_atom_data(rr->rdatas[6]);
+int
+rr_rrsig_signature(rr_type* rr, const uint8_t** sig, uint16_t* siglen)
+{
+	size_t signer_len;
+	/* 
+	 * RRSIG rdata is stored as wire format: 18 bytes of fixed field,
+	 * uncompressed signer name, and then signature.
+	 */
+	 if (rr->type != TYPE_RRSIG || rr->rdlength <= 18) {
+		return 0;
+	 }
+	 signer_len = buf_dname_length(rr->rdata+18, rr->rdlength-18);
+	 if (signer_len == 0) {
+		return 0;
+	 }
+	 *sig = rr->rdata + 18 + signer_len;
+	 *siglen = rr->rdlength - 18 - signer_len;
+	 return 1;
 }
 #endif
 
@@ -754,7 +809,7 @@ rr_type *zone_rr_iter_next(struct zone_rr_iter *iter)
 
 	while(iter->rrset != NULL) {
 		if(iter->index < iter->rrset->rr_count) {
-			return &iter->rrset->rrs[iter->index++];
+			return iter->rrset->rrs[iter->index++];
 		}
 		iter->index = 0;
 		if(iter->domain == NULL) {

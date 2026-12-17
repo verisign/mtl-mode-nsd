@@ -43,6 +43,14 @@ struct component {
 	char *str;
 };
 
+
+/* for using strcmp in qsort */
+static int
+cmpstringp(const void *p1, const void *p2)
+{
+	return strcmp(* (char * const *) p1, * (char * const *) p2);
+}
+
 %}
 
 %union {
@@ -100,12 +108,14 @@ struct component {
 %token VAR_VERSION
 %token VAR_IDENTITY
 %token VAR_NSID
+%token VAR_REPORT_CHANNEL
 %token VAR_TCP_COUNT
 %token VAR_TCP_REJECT_OVERFLOW
 %token VAR_TCP_QUERY_COUNT
 %token VAR_TCP_TIMEOUT
 %token VAR_TCP_MSS
 %token VAR_OUTGOING_TCP_MSS
+%token VAR_TCP_LISTEN_QUEUE
 %token VAR_IPV4_EDNS_SIZE
 %token VAR_IPV6_EDNS_SIZE
 %token VAR_STATISTICS
@@ -133,12 +143,18 @@ struct component {
 %token VAR_TLS_AUTH_XFR_ONLY
 %token VAR_TLS_CERT_BUNDLE
 %token VAR_PROXY_PROTOCOL_PORT
+%token VAR_ALLOW_PROXY
 %token VAR_CPU_AFFINITY
 %token VAR_XFRD_CPU_AFFINITY
 %token <llng> VAR_SERVER_CPU_AFFINITY
 %token VAR_DROP_UPDATES
 %token VAR_XFRD_TCP_MAX
 %token VAR_XFRD_TCP_PIPELINE
+%token VAR_METRICS_ENABLE
+%token VAR_METRICS_INTERFACE
+%token VAR_METRICS_PORT
+%token VAR_METRICS_PATH
+%token VAR_UDP_PADDING_PORT
 
 /* dnstap */
 %token VAR_DNSTAP
@@ -211,8 +227,14 @@ struct component {
 %token VAR_IXFR_NUMBER
 %token VAR_CREATE_IXFR
 %token VAR_CATALOG
+%token VAR_CATALOG_GROUP_PATTERN
 %token VAR_CATALOG_MEMBER_PATTERN
 %token VAR_CATALOG_PRODUCER_ZONE
+%token VAR_XDP_INTERFACE
+%token VAR_XDP_PROGRAM_PATH
+%token VAR_XDP_PROGRAM_LOAD
+%token VAR_XDP_BPFFS_PATH
+%token VAR_XDP_FORCE_COPY
 
 /* zone */
 %token VAR_ZONE
@@ -286,9 +308,25 @@ server_option:
   | VAR_IP_FREEBIND boolean
     { cfg_parser->opt->ip_freebind = $2; }
   | VAR_SEND_BUFFER_SIZE number
-    { cfg_parser->opt->send_buffer_size = (int)$2; }
+    {
+      if ($2 > 0) {
+        cfg_parser->opt->send_buffer_size = (int)$2;
+      } else if ($2 == 0) {
+        /* do nothing and use the default value */
+      } else {
+        yyerror("expected a number equal to or greater than zero");
+      }
+    }
   | VAR_RECEIVE_BUFFER_SIZE number
-    { cfg_parser->opt->receive_buffer_size = (int)$2; }
+    {
+      if ($2 > 0) {
+        cfg_parser->opt->receive_buffer_size = (int)$2;
+      } else if ($2 == 0) {
+        /* do nothing and use the default value */
+      } else {
+        yyerror("expected a number equal to or greater than zero");
+      }
+    }
   | VAR_DEBUG_MODE boolean
     { cfg_parser->opt->debug_mode = $2; }
   | VAR_USE_SYSTEMD boolean
@@ -343,6 +381,12 @@ server_option:
         }
       }
     }
+  | VAR_REPORT_CHANNEL STRING
+    {
+      if (!(cfg_parser->opt->report_channel = (dname_type *)dname_parse(cfg_parser->opt->region, $2))) {
+        yyerror("bad report-channel name %s", $2);
+      }
+    }
   | VAR_LOGFILE STRING
     { cfg_parser->opt->logfile = region_strdup(cfg_parser->opt->region, $2); }
   | VAR_LOG_ONLY_SYSLOG boolean
@@ -365,6 +409,9 @@ server_option:
     { cfg_parser->opt->tcp_mss = (int)$2; }
   | VAR_OUTGOING_TCP_MSS number
     { cfg_parser->opt->outgoing_tcp_mss = (int)$2; }
+  | VAR_TCP_LISTEN_QUEUE STRING
+    { /* With atoi is it allowed to be negative, for system chosen result. */
+      cfg_parser->opt->tcp_listen_queue = atoi($2); }
   | VAR_IPV4_EDNS_SIZE number
     { cfg_parser->opt->ipv4_edns_size = (size_t)$2; }
   | VAR_IPV6_EDNS_SIZE number
@@ -510,11 +557,17 @@ server_option:
     { cfg_parser->opt->tls_cert_bundle = region_strdup(cfg_parser->opt->region, $2); }
   | VAR_PROXY_PROTOCOL_PORT number
     {
-      struct proxy_protocol_port_list* elem = region_alloc_zero(
+      struct port_list* elem = region_alloc_zero(
 	cfg_parser->opt->region, sizeof(*elem));
       elem->port = $2;
       elem->next = cfg_parser->opt->proxy_protocol_port;
       cfg_parser->opt->proxy_protocol_port = elem;
+    }
+  | VAR_ALLOW_PROXY STRING
+    {
+      acl_options_type* acl = parse_acl_info(cfg_parser->opt->region, $2,
+	"NOKEY");
+      append_acl(&cfg_parser->opt->allow_proxy, acl);
     }
   | VAR_ANSWER_COOKIE boolean
     { cfg_parser->opt->answer_cookie = $2; }
@@ -587,6 +640,78 @@ server_option:
           }
         }
       }
+    }
+  | VAR_XDP_INTERFACE STRING
+    {
+#ifdef USE_XDP
+      cfg_parser->opt->xdp_interface = region_strdup(cfg_parser->opt->region, $2);
+#endif
+    }
+  | VAR_XDP_PROGRAM_PATH STRING
+    {
+#ifdef USE_XDP
+      cfg_parser->opt->xdp_program_path = region_strdup(cfg_parser->opt->region, $2);
+#endif
+    }
+  | VAR_XDP_PROGRAM_LOAD boolean
+    {
+#ifdef USE_XDP
+      cfg_parser->opt->xdp_program_load = $2;
+#endif
+    }
+  | VAR_XDP_BPFFS_PATH STRING
+    {
+#ifdef USE_XDP
+      cfg_parser->opt->xdp_bpffs_path = region_strdup(cfg_parser->opt->region, $2);
+#endif
+	}
+  | VAR_XDP_FORCE_COPY boolean
+    {
+#ifdef USE_XDP
+      cfg_parser->opt->xdp_force_copy = $2;
+#endif
+    }
+  | VAR_METRICS_ENABLE boolean
+    {
+#ifdef USE_METRICS
+      cfg_parser->opt->metrics_enable = $2;
+#endif /* USE_METRICS */
+    }
+  | VAR_METRICS_INTERFACE ip_address
+    {
+#ifdef USE_METRICS
+      struct ip_address_option *ip = cfg_parser->opt->metrics_interface;
+      if(ip == NULL) {
+        cfg_parser->opt->metrics_interface = $2;
+      } else {
+        while(ip->next != NULL) { ip = ip->next; }
+        ip->next = $2;
+      }
+#endif /* USE_METRICS */
+    }
+  | VAR_METRICS_PORT number
+    {
+#ifdef USE_METRICS
+      if($2 == 0) {
+        yyerror("metrics port number expected");
+      } else {
+        cfg_parser->opt->metrics_port = (int)$2;
+      }
+#endif /* USE_METRICS */
+    }
+  | VAR_METRICS_PATH STRING
+    {
+#ifdef USE_METRICS
+      cfg_parser->opt->metrics_path = region_strdup(cfg_parser->opt->region, $2);
+#endif /* USE_METRICS */
+    }
+  | VAR_UDP_PADDING_PORT number
+    {
+      struct port_list* elem = region_alloc_zero(
+	cfg_parser->opt->region, sizeof(*elem));
+      elem->port = $2;
+      elem->next = cfg_parser->opt->udp_padding_port;
+      cfg_parser->opt->udp_padding_port = elem;
     }
   ;
 
@@ -1114,6 +1239,47 @@ pattern_or_zone_option:
     { 
       cfg_parser->pattern->catalog_member_pattern = region_strdup(cfg_parser->opt->region, $2); 
     }
+  | VAR_CATALOG_GROUP_PATTERN STRING
+    {
+      struct group_arr* new_arr;
+
+      if(!cfg_parser->pattern->catalog_group_pattern) {
+	new_arr = region_alloc( cfg_parser->opt->region
+	                      , sizeof(struct group_arr) + sizeof(char*));
+	if(!new_arr) {
+	  new_arr = GROUP_ARR_NULL;
+	} else {
+	  new_arr->nmemb = 1;
+	  new_arr->groups[0] = region_strdup(cfg_parser->opt->region, $2);
+	  if(!new_arr->groups[0])
+	    new_arr->nmemb = 0;
+	}
+        cfg_parser->pattern->catalog_group_pattern = new_arr;
+
+      } else if(cfg_parser->pattern->catalog_group_pattern->nmemb == 0) {
+	; /* Pass; something went wrong earlier */
+
+      } else {
+	new_arr = region_alloc( cfg_parser->opt->region
+	                      , sizeof(struct group_arr)
+	                      + sizeof(char*) * (cfg_parser->pattern->catalog_group_pattern->nmemb + 1));
+	if(!new_arr)
+	  cfg_parser->pattern->catalog_group_pattern->nmemb = 0;
+	else {
+	  memcpy(new_arr, cfg_parser->pattern->catalog_group_pattern,
+	      sizeof(struct group_arr)
+            + sizeof(char*) * cfg_parser->pattern->catalog_group_pattern->nmemb);
+	  new_arr->groups[new_arr->nmemb] = region_strdup(cfg_parser->opt->region, $2);
+	  if(!new_arr->groups[new_arr->nmemb])
+	    new_arr->nmemb = 0;
+	  else {
+	    new_arr->nmemb += 1;
+	    qsort(new_arr->groups, new_arr->nmemb, sizeof(char*), cmpstringp);
+	  }
+          cfg_parser->pattern->catalog_group_pattern = new_arr;
+	}
+      }
+    }
   | VAR_CATALOG_PRODUCER_ZONE STRING 
     {
       dname_type *dname;
@@ -1126,6 +1292,12 @@ pattern_or_zone_option:
       } else {
         region_recycle(cfg_parser->opt->region, dname, dname_total_size(dname));
         cfg_parser->pattern->catalog_producer_zone = region_strdup(cfg_parser->opt->region, $2); 
+      }
+    }
+  | VAR_REPORT_CHANNEL STRING
+    {
+      if (!(cfg_parser->pattern->report_channel = (dname_type *)dname_parse(cfg_parser->opt->region, $2))) {
+        yyerror("bad report-channel name %s", $2);
       }
     };
 

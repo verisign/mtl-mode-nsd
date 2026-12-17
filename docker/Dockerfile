@@ -32,24 +32,24 @@
 #
 
 # Use the pqc_base image that has the depenencies available
-FROM pqc_mtl_mode:latest as nsd-mtl-build
+FROM pqc_mtl_mode:latest AS nsd-mtl-build
 
 USER root
-RUN dnf -y install autoconf automake gcc make libevent-devel flex bison libtool
-
+RUN dnf -y install autoconf automake gcc make libevent-devel flex bison libtool \
+    protobuf-c-compiler protobuf-c-devel fstrm-devel
 # Set the working directory in the container
 RUN mkdir -p /usr/local/app 
 WORKDIR /usr/local/app
 
 #######################################
-# Build the LDNS Library with the PQC extensions
+# Build the NSD Library with the PQC extensions
 #######################################
 COPY ./src /usr/local/app
 
 RUN touch zparser.y && autoconf -V
 RUN cd simdzone && autoreconf -fi && cd ..
 RUN libtoolize -ci && aclocal && autoconf && autoheader 
-RUN ./configure --enable-root-server --enable-draft-mtl
+RUN ./configure --enable-draft-mtl
 RUN make && make nsd-mem
 
 # Setup the runnable image
@@ -57,7 +57,7 @@ FROM pqc_mtl_mode:latest
 
 # Setup the nsd use
 RUN groupadd nsd; adduser nsd -g nsd
-RUN dnf install -y libevent net-tools tcpdump python3.14
+RUN dnf install -y libevent net-tools tcpdump python3 protobuf-c fstrm
 
 RUN mkdir -p /usr/local/sbin /usr/local/etc/nsd
 COPY --from=nsd-mtl-build /usr/local/app/nsd /usr/local/sbin
