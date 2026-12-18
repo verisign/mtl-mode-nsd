@@ -36,6 +36,7 @@
 #include "options.h"
 #include "nsec3.h"
 #include "tsig.h"
+#include "rdata.h"
 
 /* [Bug #253] Adding unnecessary NS RRset may lead to undesired truncation.
  * This function determines if the final response packet needs the NS RRset
@@ -201,12 +202,35 @@ query_create(region_type *region, uint16_t *compressed_dname_offsets,
 	query->tsig_update_it = 1;
 	query->tsig_sign_it = 1;
 
-	#ifdef MTL_MODE_FULL_CODE	
-	query->reply_full = 0;
-	#endif
-
-
 	return query;
+}
+
+query_type *
+query_create_with_buffer(region_type *region,
+	uint16_t *compressed_dname_offsets, size_t compressed_dname_size,
+	domain_type **compressed_dnames, struct buffer *buffer)
+{
+	query_type *query
+		= (query_type *) region_alloc_zero(region, sizeof(query_type));
+	/* create region with large block size, because the initial chunk
+	   saves many mallocs in the server */
+	query->region = region_create_custom(xalloc, free, 16384, 16384/8, 32, 0);
+	region_add_cleanup(region, query_cleanup, query);
+	query->compressed_dname_offsets = compressed_dname_offsets;
+	query->compressed_dnames = compressed_dnames;
+	query->packet = buffer;
+	query->compressed_dname_offsets_size = compressed_dname_size;
+	tsig_create_record(&query->tsig, region);
+	query->tsig_prepare_it = 1;
+	query->tsig_update_it = 1;
+	query->tsig_sign_it = 1;
+	return query;
+}
+
+void
+query_set_buffer_data(query_type *q, void *data, size_t data_capacity)
+{
+	buffer_create_from(q->packet, data, data_capacity);
 }
 
 void
@@ -226,7 +250,9 @@ query_reset(query_type *q, size_t maxlen, int is_tcp)
 	region_free_all(q->region);
 	q->remote_addrlen = (socklen_t)sizeof(q->remote_addr);
 	q->client_addrlen = (socklen_t)sizeof(q->client_addr);
-	q->is_proxied = 0;
+	q->may_pad = 0;
+	if(!is_tcp)
+		q->is_proxied = 0;
 	q->maxlen = maxlen;
 	q->reserved_space = 0;
 	buffer_clear(q->packet);
@@ -474,6 +500,7 @@ answer_notify(struct nsd* nsd, struct query *query)
 	{
 		int s = nsd->serve2xfrd_fd_send[nsd->this_child->child_num];
 		uint16_t sz;
+		uint32_t sz32;
 		uint32_t acl_send = htonl(acl_num);
 		uint32_t acl_xfr;
 		size_t pos;
@@ -494,8 +521,11 @@ answer_notify(struct nsd* nsd, struct query *query)
 			return query_error(query, NSD_RC_SERVFAIL);
 		/* forward to xfrd for processing
 		   Note. Blocking IPC I/O, but acl is OK. */
-		sz = buffer_limit(query->packet)
+		sz32 = buffer_limit(query->packet)
 		   + sizeof(acl_send) + sizeof(acl_xfr);
+		if(sz32 > 0xFFFF)
+			return query_error(query, NSD_RC_SERVFAIL);
+		sz = (uint16_t)sz32;
 		sz = htons(sz);
 		if(!write_socket(s, &sz, sizeof(sz)) ||
 			!write_socket(s, buffer_begin(query->packet),
@@ -684,7 +714,7 @@ struct additional_rr_types rt_additional_rr_types[] = {
 
 static void
 add_additional_rrsets(struct query *query, answer_type *answer,
-		      rrset_type *master_rrset, size_t rdata_index,
+		      rrset_type *master_rrset, uint16_t rdata_offset,
 		      int allow_glue, struct additional_rr_types types[])
 {
 	size_t i;
@@ -692,11 +722,11 @@ add_additional_rrsets(struct query *query, answer_type *answer,
 	assert(query);
 	assert(answer);
 	assert(master_rrset);
-	assert(rdata_atom_is_domain(rrset_rrtype(master_rrset), rdata_index));
 
 	for (i = 0; i < master_rrset->rr_count; ++i) {
 		int j;
-		domain_type *additional = rdata_atom_domain(master_rrset->rrs[i].rdatas[rdata_index]);
+		domain_type *additional = rdata_domain_ref_offset(
+			master_rrset->rrs[i], rdata_offset);
 		domain_type *match = additional;
 
 		assert(additional);
@@ -774,30 +804,40 @@ add_rrset(struct query   *query,
 	case TYPE_NS:
 #if defined(INET6)
 		/* if query over IPv6, swap A and AAAA; put AAAA first */
-		add_additional_rrsets(query, answer, rrset, 0, 1,
+		add_additional_rrsets(query, answer, rrset,
+			0, 1,
 			(query->client_addr.ss_family == AF_INET6)?
 			swap_aaaa_additional_rr_types:
 			default_additional_rr_types);
 #else
-		add_additional_rrsets(query, answer, rrset, 0, 1,
+		add_additional_rrsets(query, answer, rrset,
+				      0, 1,
 				      default_additional_rr_types);
 #endif
 		break;
 	case TYPE_MB:
-		add_additional_rrsets(query, answer, rrset, 0, 0,
+		add_additional_rrsets(query, answer, rrset,
+				      0, 0,
 				      default_additional_rr_types);
 		break;
 	case TYPE_MX:
+		add_additional_rrsets(query, answer, rrset,
+				      2, 0,
+				      default_additional_rr_types);
+		break;
 	case TYPE_KX:
-		add_additional_rrsets(query, answer, rrset, 1, 0,
+		add_additional_rrsets(query, answer, rrset,
+				      2, 0,
 				      default_additional_rr_types);
 		break;
 	case TYPE_RT:
-		add_additional_rrsets(query, answer, rrset, 1, 0,
+		add_additional_rrsets(query, answer, rrset,
+				      2, 0,
 				      rt_additional_rr_types);
 		break;
 	case TYPE_SRV:
-		add_additional_rrsets(query, answer, rrset, 3, 0,
+		add_additional_rrsets(query, answer, rrset,
+				      6, 0,
 				      default_additional_rr_types);
 		break;
 	default:
@@ -834,10 +874,10 @@ query_synthesize_cname(struct query* q, struct answer* answer, const dname_type*
 	for(j=0; j<answer->rrset_count; ++j) {
 		if(answer->section[j] == ANSWER_SECTION &&
 			answer->rrsets[j]->rr_count == 1 &&
-			answer->rrsets[j]->rrs[0].type == TYPE_CNAME &&
-			dname_compare(domain_dname(answer->rrsets[j]->rrs[0].owner), from_name) == 0 &&
-			answer->rrsets[j]->rrs[0].rdata_count == 1 &&
-			dname_compare(domain_dname(answer->rrsets[j]->rrs[0].rdatas->domain), to_name) == 0) {
+			answer->rrsets[j]->rrs[0]->type == TYPE_CNAME &&
+			dname_compare(domain_dname(answer->rrsets[j]->rrs[0]->owner), from_name) == 0 &&
+			answer->rrsets[j]->rrs[0]->rdlength >= 1 &&
+			dname_compare(domain_dname(rdata_domain_ref(answer->rrsets[j]->rrs[0])), to_name) == 0) {
 			DEBUG(DEBUG_QUERY,2, (LOG_INFO, "loop for synthesized CNAME rrset for query %s", dname_to_string(q->qname, NULL)));
 			return 0;
 		}
@@ -893,20 +933,26 @@ query_synthesize_cname(struct query* q, struct answer* answer, const dname_type*
 	*to_closest_match = cname_dest;
 
 	/* allocate the CNAME RR */
-	rrset = (rrset_type*) region_alloc(q->region, sizeof(rrset_type));
+	rrset = (rrset_type*) region_alloc(q->region, sizeof(rrset_type)
+#ifdef PACKED_STRUCTS
+		+ sizeof(rr_type*)
+#endif
+		);
 	memset(rrset, 0, sizeof(rrset_type));
 	rrset->zone = q->zone;
 	rrset->rr_count = 1;
-	rrset->rrs = (rr_type*) region_alloc(q->region, sizeof(rr_type));
-	memset(rrset->rrs, 0, sizeof(rr_type));
-	rrset->rrs->owner = cname_domain;
-	rrset->rrs->ttl = ttl;
-	rrset->rrs->type = TYPE_CNAME;
-	rrset->rrs->klass = CLASS_IN;
-	rrset->rrs->rdata_count = 1;
-	rrset->rrs->rdatas = (rdata_atom_type*)region_alloc(q->region,
-		sizeof(rdata_atom_type));
-	rrset->rrs->rdatas->domain = cname_dest;
+#ifndef PACKED_STRUCTS
+	rrset->rrs = (rr_type**) region_alloc(q->region, sizeof(rr_type*));
+#endif
+	rrset->rrs[0] = (rr_type*) region_alloc(q->region,
+		sizeof(rr_type)+sizeof(void*));
+	memset(rrset->rrs[0], 0, sizeof(rr_type));
+	rrset->rrs[0]->owner = cname_domain;
+	rrset->rrs[0]->ttl = ttl;
+	rrset->rrs[0]->type = TYPE_CNAME;
+	rrset->rrs[0]->klass = CLASS_IN;
+	rrset->rrs[0]->rdlength = sizeof(void*);
+	memcpy(rrset->rrs[0]->rdata, &cname_dest, sizeof(void*));
 
 	if(!add_rrset(q, answer, ANSWER_SECTION, cname_domain, rrset)) {
 		DEBUG(DEBUG_QUERY,2, (LOG_INFO, "could not add synthesized CNAME rrset to packet for query %s", dname_to_string(q->qname, NULL)));
@@ -988,7 +1034,8 @@ answer_nodata(struct query *query, answer_type *answer, domain_type *original)
 	answer_soa(query, answer);
 
 #ifdef NSEC3
-	if (query->edns.dnssec_ok && query->zone->nsec3_param) {
+	if (query->edns.dnssec_ok && query->zone->nsec3_param &&
+		zone_is_secure(query->zone)) {
 		nsec3_answer_nodata(query, answer, original);
 	} else
 #endif
@@ -1094,11 +1141,14 @@ answer_domain(struct nsd* nsd, struct query *q, answer_type *answer,
 		assert(rrset->rr_count > 0);
 		if (added) {
 			/* only process first CNAME record */
-			domain_type *closest_match = rdata_atom_domain(rrset->rrs[0].rdatas[0]);
+			domain_type *closest_match = rdata_domain_ref(rrset->rrs[0]);
 			domain_type *closest_encloser = closest_match;
 			zone_type* origzone = q->zone;
 			++q->cname_count;
 
+			if (q->cname_count >= MAX_CNAME_CHAIN) {
+				return;
+			}
 			answer_lookup_zone(nsd, q, answer, closest_match->number,
 					     closest_match == closest_encloser,
 					     closest_match, closest_encloser,
@@ -1163,7 +1213,7 @@ answer_authoritative(struct nsd   *nsd,
 		/* process DNAME */
 		const dname_type* name = qname;
 		domain_type* src = closest_encloser;
-		domain_type *dest = rdata_atom_domain(rrset->rrs[0].rdatas[0]);
+		domain_type *dest = rdata_domain_ref(rrset->rrs[0]);
 		const dname_type* newname;
 		size_t newnum = 0;
 		zone_type* origzone = q->zone;
@@ -1193,11 +1243,12 @@ answer_authoritative(struct nsd   *nsd,
 			return;
 		}
 		DEBUG(DEBUG_QUERY,2, (LOG_INFO, "->result is %s", dname_to_string(newname, NULL)));
+
 		/* follow the DNAME */
 		(void)namedb_lookup(nsd->db, newname, &closest_match, &closest_encloser);
 		/* synthesize CNAME record */
 		newnum = query_synthesize_cname(q, answer, name, newname,
-			src, closest_encloser, &closest_match, rrset->rrs[0].ttl);
+			src, closest_encloser, &closest_match, rrset->rrs[0]->ttl);
 		if(!newnum) {
 			/* could not synthesize the CNAME. */
 			/* return previous CNAMEs to make resolver recurse for us */
@@ -1207,6 +1258,9 @@ answer_authoritative(struct nsd   *nsd,
 			/* The synthesized CNAME is the answer to
 			 * that query, same as BIND does for query
 			 * of type CNAME */
+			return;
+		}
+		if (q->cname_count >= MAX_CNAME_CHAIN) {
 			return;
 		}
 
@@ -1733,6 +1787,16 @@ query_process(query_type *q, nsd_type *nsd, uint32_t *now_p)
 		cookie_verify(q, nsd, now_p);
 
 	query_prepare_response(q);
+	if(q->reserved_space + QHEADERSZ + (size_t)q->qname->name_size +
+		2 /* qtype */ + 2 /* qclass */ > q->maxlen) {
+		/* Clear out some space, and return error, it does not fit. */
+		q->edns.status = EDNS_NOT_PRESENT;
+		q->tsig.status = TSIG_NOT_PRESENT;
+		if(q->tcp)
+			return query_error(q, NSD_RC_SERVFAIL);
+		TC_SET(q->packet);
+		return query_error(q, NSD_RC_OK);
+	}
 
 	if (q->qclass != CLASS_IN && q->qclass != CLASS_ANY) {
 		if (q->qclass == CLASS_CH) {
@@ -1763,6 +1827,7 @@ void
 query_add_optional(query_type *q, nsd_type *nsd, uint32_t *now_p)
 {
 	struct edns_data *edns = &nsd->edns_ipv4;
+	const dname_type* report_channel = NULL;
 #if defined(INET6)
 	if (q->client_addr.ss_family == AF_INET6) {
 		edns = &nsd->edns_ipv6;
@@ -1786,6 +1851,50 @@ query_add_optional(query_type *q, nsd_type *nsd, uint32_t *now_p)
 				6 + ( q->edns.ede_text_len
 			            ? q->edns.ede_text_len : 0);
 
+		if(q->edns.zoneversion
+		&& q->zone
+		&& q->zone->soa_rrset
+		&& q->zone->soa_rrset->rr_count >= 1
+		&& q->zone->soa_rrset->rrs[0]->rdlength >= 20 /* 5x 32bit numbers */ +2*sizeof(void*) /* two pointers to domain names */)
+			q->edns.opt_reserved_space += sizeof(uint16_t)
+			                           +  sizeof(uint16_t)
+			                           +  sizeof(uint8_t)
+			                           +  sizeof(uint8_t)
+			                           +  sizeof(uint32_t);
+		if(q->zone
+		&& q->zone->opts
+		&& q->zone->opts->pattern
+		&& q->zone->opts->pattern->report_channel
+		&& q->zone->opts->pattern->report_channel->name_size)
+			report_channel = q->zone->opts->pattern->report_channel;
+
+		else if(nsd->options->report_channel
+		     && nsd->options->report_channel->name_size)
+			report_channel = nsd->options->report_channel;
+
+		if(report_channel && buffer_available(q->packet,
+				2 + q->edns.opt_reserved_space +
+				4 + report_channel->name_size)) {
+			q->edns.opt_reserved_space +=
+				4 + report_channel->name_size;
+		} else
+			report_channel = NULL;
+
+		if(q->edns.padding) {
+			size_t cur_sz = buffer_position(q->packet) + 2 + q->edns.opt_reserved_space;
+			size_t padded_sz = (((cur_sz - 1) / PADDING_BLOCK_SZ) + 1) * PADDING_BLOCK_SZ;
+			size_t to_padd = padded_sz - cur_sz;
+			/* Need 4 bytes for option code and length */
+			q->edns.padding = to_padd >= 4 ? to_padd
+			                : to_padd >  0 ? (PADDING_BLOCK_SZ + to_padd) 
+					: 0; /* Multiple of PADDING_BLOCK_SZ,
+			                      * so no outgoing padding option */
+			if(!buffer_available(q->packet, 2+q->edns.opt_reserved_space+q->edns.padding) || cur_sz + q->edns.padding > 65535)
+				q->edns.padding = 0;
+			if(q->edns.padding) {
+				q->edns.opt_reserved_space += q->edns.padding;
+			}
+		}
 		if(q->edns.opt_reserved_space == 0 || !buffer_available(
 			q->packet, 2+q->edns.opt_reserved_space)) {
 			/* fill with NULLs */
@@ -1800,6 +1909,24 @@ query_add_optional(query_type *q, nsd_type *nsd, uint32_t *now_p)
 				/* nsid payload */
 				buffer_write(q->packet, nsd->nsid, nsd->nsid_len);
 			}
+			if(q->edns.zoneversion
+			&& q->zone
+			&& q->zone->soa_rrset
+			&& q->zone->soa_rrset->rr_count >= 1
+			&& q->zone->soa_rrset->rrs[0]->rdlength >= 20+2*sizeof(void*) /* 5x4 bytes and 2 pointers to domains */ ) {
+				uint32_t serial = 0;
+				buffer_write_u16(q->packet, ZONEVERSION_CODE);
+				buffer_write_u16( q->packet
+				                , sizeof(uint8_t)
+						+ sizeof(uint8_t)
+						+ sizeof(uint32_t));
+				buffer_write_u8(q->packet,
+				    domain_dname(q->zone->apex)->label_count - 1);
+				buffer_write_u8( q->packet
+				               , ZONEVERSION_SOA_SERIAL);
+				retrieve_soa_rdata_serial(q->zone->soa_rrset->rrs[0], &serial);
+				buffer_write_u32(q->packet, serial);
+			}
 			if(q->edns.cookie_status != COOKIE_NOT_PRESENT) {
 				/* cookie opt header */
 				buffer_write(q->packet, edns->cookie, OPT_HDR);
@@ -1808,13 +1935,13 @@ query_add_optional(query_type *q, nsd_type *nsd, uint32_t *now_p)
 				buffer_write(q->packet, q->edns.cookie, 24);
 			}
 			#ifdef MTL_MODE_FULL_CODE
-			if(q->edns.sigtag_enabled) {
+			if (q->edns.sigtag_enabled) {
 				uint8_t sigtag_buffer[] = {0xFE, 0x1A, 0x00, 0x00};
 				uint16_t sigtag_code = htons(MTL_MODE_FULL_CODE);
 				memcpy(sigtag_buffer, &sigtag_code, sizeof(uint16_t));
 
 				/* sigtag edns opt header */
-				buffer_write(q->packet, sigtag_buffer, OPT_HDR);				
+				buffer_write(q->packet, sigtag_buffer, OPT_HDR);	
 			}
 			#endif
 			/* Append Extended DNS Error (RFC8914) option if needed */
@@ -1832,6 +1959,18 @@ query_add_optional(query_type *q, nsd_type *nsd, uint32_t *now_p)
 					buffer_write(q->packet,
 							q->edns.ede_text,
 							q->edns.ede_text_len);
+			}
+			if(report_channel) {
+				buffer_write_u16(q->packet, REPORT_CHANNEL_CODE);
+				buffer_write_u16(q->packet, report_channel->name_size);
+				buffer_write(q->packet, dname_name(report_channel)
+				                      , report_channel->name_size);
+			}
+			if(q->edns.padding) {
+				assert(q->edns.padding >= 4);
+				buffer_write_u16(q->packet, PADDING_CODE);
+				buffer_write_u16(q->packet, q->edns.padding - 4);
+				buffer_fill(q->packet, 0, q->edns.padding - 4);
 			}
 		}
 		ARCOUNT_SET(q->packet, ARCOUNT(q->packet) + 1);

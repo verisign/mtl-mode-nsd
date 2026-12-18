@@ -1,0 +1,82 @@
+# #-- svcb_uint16_wrap.test --#
+# source the master var file when it's there
+[ -f ../.tpkg.var.master ] && source ../.tpkg.var.master
+# use .tpkg.var.test for in test variable passing
+[ -f .tpkg.var.test ] && source .tpkg.var.test
+. ../common.sh
+PRE="../.."
+
+if [ ! -e nsd_axfr.conf ]; then
+	echo "Trying to load zone with problematic SVCB instead of AXFR from ldns-testns"
+	$PRE/nsd-checkzone . svcb_uint16_wrap.problem-zone
+	if [ $? -eq 0 ]; then
+		echo "Zone with SVCB that wraps the uint16_t is loaded successfully"
+		echo "This version of NSD does not have the issue"
+		$PRE/nsd-checkzone . svcb_uint16_wrap.problem-zone2
+		RETURN_CODE=$?
+		if [ $RETURN_CODE -eq 1 ]; then
+			echo "SVCB with longer than 65528 rdata results in a normal error"
+			exit 0
+		elif [ $RETURN_CODE -eq 0 ]; then
+			echo "SVCB with longer than 65528 rdata does not cause an error"
+			echo "with non-checking builds. rdata is too small!"
+			$PRE/nsd-checkzone -p . svcb_uint16_wrap.problem-zone2
+			exit 1
+		else
+			echo "SVCB with longer than 65528 rdata crashes nsd on checking builds"
+			exit 1
+		fi
+	else
+		echo "ERROR: Zone with SVCB that wraps the uint16_t could not be loaded"
+		echo "ERROR: This version of NSD does NOT have the issuei, yay!"
+		exit 1
+	fi
+fi
+
+# start NSD
+get_random_port 1
+TPKG_PORT=$RND_PORT
+
+TPKG_NSD_PID="nsd.pid.$$"
+TPKG_NSD="$PRE/nsd"
+# share the vars
+echo "export TPKG_PORT=$TPKG_PORT" >> .tpkg.var.test
+
+(  rm -f crash.txt \
+&& $TPKG_NSD -c nsd_axfr.conf -u "" -p $TPKG_PORT -P $TPKG_NSD_PID -V 6 -l nsd.log -d \
+|| echo "NSD crashed" > crash.txt ) &
+sleep 1
+if [ -e crash.txt ]; then
+	cat nsd.log
+	echo "NSD could not handle out-of-bounds SVCB RR and crashed"
+	exit 1
+fi
+wait_nsd_up nsd.log
+echo ""
+echo "NSD log:"
+cat nsd.log
+echo ""
+echo "Tranfer of zone with dig:"
+dig -p $TPKG_PORT @127.0.0.1 victim. AXFR
+echo ""
+sleep 1
+echo "Written out zone by NSD:"
+$PRE/nsd-control -c nsd_axfr.conf write
+sleep 1
+cat svcb_uint16_wrap.zone
+
+$PRE/nsd-checkzone . svcb_uint16_wrap.problem-zone2
+RETURN_CODE=$?
+if [ $RETURN_CODE -eq 1 ]; then
+	echo "SVCB with longer than 65528 rdata results in a normal error"
+	exit 0
+elif [ $RETURN_CODE -eq 0 ]; then
+	echo "SVCB with longer than 65528 rdata does not cause an error"
+	echo "with non-checking builds. rdata is too small!"
+	$PRE/nsd-checkzone -p . svcb_uint16_wrap.problem-zone2
+	exit 1
+else
+	echo "SVCB with longer than 65528 rdata crashes nsd on checking builds"
+	exit 1
+fi
+

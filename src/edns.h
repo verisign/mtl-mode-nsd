@@ -19,16 +19,25 @@ struct query;
 #define OPT_HDR 4U                      /* NSID opt header length */
 #define NSID_CODE       3               /* nsid option code */
 #define COOKIE_CODE    10               /* COOKIE option code */
+#define PADDING_CODE   12               /* Padding option code */
 #define EDE_CODE       15               /* Extended DNS Errors option code */
+#define REPORT_CHANNEL_CODE 18          /* Monitoring agent domain */
+#define ZONEVERSION_CODE 19             /* ZONEVERSION option code */
 #define DNSSEC_OK_MASK  0x8000U         /* do bit mask */
+
+/* https://iana.org/assignments/dns-parameters/#zoneversion-type-values */
+#define ZONEVERSION_SOA_SERIAL 0
+
+/* See RFC 8467 */
+#define PADDING_BLOCK_SZ 468
 
 struct edns_data
 {
-	char ok[OPT_LEN];
-	char error[OPT_LEN];
-	char rdata_none[OPT_RDATA];
-	char nsid[OPT_HDR];
-	char cookie[OPT_HDR];
+	unsigned char ok[OPT_LEN];
+	unsigned char error[OPT_LEN];
+	unsigned char rdata_none[OPT_RDATA];
+	unsigned char nsid[OPT_HDR];
+	unsigned char cookie[OPT_HDR];
 };
 typedef struct edns_data edns_data_type;
 
@@ -73,6 +82,9 @@ struct edns_record
 	size_t		   opt_reserved_space;
 	int                dnssec_ok;
 	int                nsid;
+	int                zoneversion;
+	int                padding;
+	int		   cookie_seen;
 	cookie_status_type cookie_status;
 	size_t             cookie_len;
 	uint8_t            cookie[40];
@@ -80,10 +92,9 @@ struct edns_record
 	char*              ede_text; /* RFC 8914 - Extended DNS Errors text*/
 	uint16_t           ede_text_len;
 #ifdef MTL_MODE_FULL_CODE
-	int                mtl_mode_full;
 	sigtag_list        sigtags_list[MAX_SIG_TAGS*2];
 	uint8_t            sigtag_enabled;
-#endif
+#endif	
 };
 typedef struct edns_record edns_record_type;
 

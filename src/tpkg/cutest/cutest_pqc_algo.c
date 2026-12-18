@@ -1,15 +1,18 @@
 /*
-	test bitset.h
+	test val_pqc_algo.h
 */
 
+#include "config.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include "namedb.h"
 #include "val_pqc_algo.h"
 #include "tpkg/cutest/cutest.h"
 
-#define ML_DSA_44_MTL_ALGOID 118
+#define ML_DSA_44_MTL_ALGOID 19
 
 uint8_t sigbytes_buffer[] ={0x00,0x00,0x47,0xd4,0x0e,0xf2,0x94,0x7f,0x48,0xf0,0xca,0xbd,0x32,0x9f,0xa2,0x50,0x33,0x6c,0xc0,0x81,0xf8,0x33,0x49,0xe9,0xa7,0x53,0xd7,0xa1,0xf7,0xef,0x1a,0x23,
                             0xb1,0x3d,0x00,0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x52,0xe8,0x7f,0x80,0xd0,0x1a,0xc6,0xdf,0xd0,0xc7,0xde,0xd4,
@@ -94,295 +97,109 @@ size_t sigbytes_buffer_len = 5048;
 uint8_t sigbytes_sid[] = {0x47,0xd4,0x0e,0xf2,0x94,0x7f,0x48,0xf0,0xca,0xbd,0x32,0x9f,0xa2,0x50,0x33,0x6c,0xc0,0x81,0xf8,0x33,0x49,0xe9,0xa7,0x53,0xd7,0xa1,0xf7,0xef,0x1a,0x23,0xb1,0x3d};
 size_t sigbytes_sid_len = 32;
 
+/* based on above content */
+#define SIG_HEADER_LEN 74 
+#define FULL_SIG_LEN (SIG_HEADER_LEN + 2 + (6*16))
 
-static uint16_t* create_atom_type(uint16_t length, uint8_t* data) {
-    uint8_t *buffer = calloc(1, length+2);
+static rr_type* create_rrsig(uint16_t rrtype, uint8_t algo, const uint8_t* signature, size_t siglen) {
+    uint8_t fixed[18] = {
+        0x00, 0x2e,                 /* type covered */
+        0x00,                       /* algorithm (set below )*/
+        0x02,                       /* labels */
+        0x00, 0x01, 0x51, 0x80,     /* original TTL */
+        0x00, 0x00, 0x00, 0x00,     /* signature expiry */
+        0x00, 0x00, 0x00, 0x00,     /* signature inception*/
+        0xaa, 0xaa                  /* key tag */
+    };
+    size_t rdlength = sizeof(fixed) + 1 + siglen; // + 1 for root signer name
+    rr_type* rr = calloc(1, sizeof(rr_type) + rdlength);
 
-    memcpy(buffer, &length, sizeof(uint16_t));
-    memcpy(buffer + 2, data, length);
+    fixed[2] = algo;
+    rr->owner = NULL;
+    rr->ttl = 86400;
+    rr->type = rrtype;
+    rr->klass = CLASS_IN;
+    rr->rdlength = (uint16_t) rdlength;
+    memcpy(rr->rdata, fixed, sizeof(fixed));
+    rr->rdata[sizeof(fixed)] = 0; // root label
+    memcpy(rr->rdata + sizeof(fixed) + 1, signature, siglen);
+    return rr;
+}
 
-    return (uint16_t*)buffer;
-} 
+static void fill_signature(uint8_t* signature, uint8_t siblings) {
+    memset(signature, 0xff, 1024);
+    signature[SIG_HEADER_LEN] = 0x00;
+    signature[SIG_HEADER_LEN + 1] = siblings;
+}
+
 
 static void get_condensed_size_valid_size(CuTest *tc) {
-	rdata_atom_type temp_rdata[MAXRDATALEN];
-    size_t cond_len = 75 + 2 + (6*16);
-    size_t sig_len = 0;
-    rr_type rr;
-    rr.owner = NULL;    
-    rr.ttl = 86400;
-    rr.type = TYPE_RRSIG;
-    rr.klass = CLASS_IN;
-    rr.rdata_count = 8;
-    rr.rdatas = &temp_rdata[0];
-
-    uint8_t type_covered[] = {46, 00};
-    uint8_t algorithm[] = {ML_DSA_44_MTL_ALGOID};
-    uint8_t labels[] = {2};
-    uint8_t ttl[] = {0x00, 0x01, 0x51, 0x80};
-    uint8_t blank[] = {0x00, 0x00, 0x00, 0x00};
-    uint8_t key_tag[] = {0xaa, 0xaa};
     uint8_t signature[1024];
-    memset(&signature[0], 0xff, 1024); 
-    // Set the sibling count to 6
-    signature[75] = 0x00;
-    signature[76] = 0x06;
+    size_t sig_len = 0;
+    rr_type* rr;
 
-    // Type Covered (16-bit integer)
-    temp_rdata[0].data = create_atom_type(2, &type_covered[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[0]) == 2);
-
-    // Algorithm (8-bit integer)
-    temp_rdata[1].data = create_atom_type(1, &algorithm[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[1]) == 1);
-
-    // Labels (8-bit integer)
-    temp_rdata[2].data = create_atom_type(1, &labels[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[2]) == 1);
-
-    // Original TTL (32-bit integer)
-    temp_rdata[3].data = create_atom_type(4, &ttl[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[3]) == 4);        
-
-    //  Signature Expiration (32-bit integer)
-    temp_rdata[4].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[4]) == 4);   
-
-    // Signature Inception (32-bit integer)
-    temp_rdata[5].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[5]) == 4); 
-
-    // Key Tag (16-bit integer)
-    temp_rdata[6].data = create_atom_type(2, &key_tag[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[6]) == 2);
-
-    // Signers Name        - Domain Name
-    temp_rdata[7].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[7]) == 4);  
-
-    // Signature            - Binary Data
-    temp_rdata[8].data = create_atom_type(cond_len, &signature[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[8]) == cond_len);  
-    
-    CuAssert(tc, "", val_algo_get_condensed_size(&rr, &sig_len) == 0);
-    CuAssert(tc, "", sig_len == cond_len);  
-    
-    for(int i=0; i<9; i++) {
-        free(temp_rdata[i].data);
-    }
+    // set the sibling count to 6
+    fill_signature(signature, 6);
+    rr = create_rrsig(TYPE_RRSIG, ML_DSA_44_MTL_ALGOID, signature, FULL_SIG_LEN);
+    CuAssert(tc, "", val_algo_get_condensed_size(rr, &sig_len) == 0);
+    CuAssert(tc, "", sig_len == FULL_SIG_LEN);
+    free(rr);
 }
 
 
 static void get_condensed_size_invalid_size(CuTest *tc) {
-	rdata_atom_type temp_rdata[MAXRDATALEN];
-    size_t cond_len = 75 + 2 + (6*16);
-    size_t sig_len = 0;
-    rr_type rr;
-    rr.owner = NULL;    
-    rr.ttl = 86400;
-    rr.type = TYPE_RRSIG;
-    rr.klass = CLASS_IN;
-    rr.rdata_count = 8;
-    rr.rdatas = &temp_rdata[0];
-
-    uint8_t type_covered[] = {46, 00};
-    uint8_t algorithm[] = {ML_DSA_44_MTL_ALGOID};
-    uint8_t labels[] = {2};
-    uint8_t ttl[] = {0x00, 0x01, 0x51, 0x80};
-    uint8_t blank[] = {0x00, 0x00, 0x00, 0x00};
-    uint8_t key_tag[] = {0xaa, 0xaa};
     uint8_t signature[1024];
-    memset(&signature[0], 0xff, 1024); 
-    // Set the sibling count to 7 (one more than is in signature)
-    signature[75] = 0x00;
-    signature[76] = 0x07;
+    size_t sig_len = 0;
+    rr_type* rr;
 
-    // Type Covered (16-bit integer)
-    temp_rdata[0].data = create_atom_type(2, &type_covered[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[0]) == 2);
-
-    // Algorithm (8-bit integer)
-    temp_rdata[1].data = create_atom_type(1, &algorithm[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[1]) == 1);
-
-    // Labels (8-bit integer)
-    temp_rdata[2].data = create_atom_type(1, &labels[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[2]) == 1);
-
-    // Original TTL (32-bit integer)
-    temp_rdata[3].data = create_atom_type(4, &ttl[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[3]) == 4);        
-
-    //  Signature Expiration (32-bit integer)
-    temp_rdata[4].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[4]) == 4);   
-
-    // Signature Inception (32-bit integer)
-    temp_rdata[5].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[5]) == 4); 
-
-    // Key Tag (16-bit integer)
-    temp_rdata[6].data = create_atom_type(2, &key_tag[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[6]) == 2);
-
-    // Signers Name        - Domain Name
-    temp_rdata[7].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[7]) == 4);  
-
-    // Signature            - Binary Data
-    temp_rdata[8].data = create_atom_type(cond_len, &signature[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[8]) == cond_len);  
-    
-    CuAssert(tc, "", val_algo_get_condensed_size(&rr, &sig_len) == 3);
-    CuAssert(tc, "", sig_len == 0);  
-    
-    for(int i=0; i<9; i++) {
-        free(temp_rdata[i].data);
-    }    
+    // set the sibling count to 7 (exceeds actual number of 6 in sig)
+    fill_signature(signature, 7);
+    rr = create_rrsig(TYPE_RRSIG, ML_DSA_44_MTL_ALGOID, signature, FULL_SIG_LEN);
+    CuAssert(tc, "", val_algo_get_condensed_size(rr, &sig_len) == 3);
+    CuAssert(tc, "", sig_len == 0);
+    free(rr);
 }
 
 static void get_condensed_size_invalid_header(CuTest *tc) {
-	rdata_atom_type temp_rdata[MAXRDATALEN];
-    size_t cond_len = 75 + 2 + (6*16);
-    size_t sig_len = 0;
-    rr_type rr;
-    rr.owner = NULL;    
-    rr.ttl = 86400;
-    rr.type = TYPE_RRSIG;
-    rr.klass = CLASS_IN;
-    rr.rdata_count = 8;
-    rr.rdatas = &temp_rdata[0];
-
-    uint8_t type_covered[] = {46, 00};
-    uint8_t algorithm[] = {ML_DSA_44_MTL_ALGOID};
-    uint8_t labels[] = {2};
-    uint8_t ttl[] = {0x00, 0x01, 0x51, 0x80};
-    uint8_t blank[] = {0x00, 0x00, 0x00, 0x00};
-    uint8_t key_tag[] = {0xaa, 0xaa};
     uint8_t signature[1024];
-    memset(&signature[0], 0xff, 1024); 
-    // Set the sibling count to 7 (one more than is in signature)
-    signature[75] = 0x00;
-    signature[76] = 0x07;
+    size_t sig_len = 0;
+    rr_type* rr;
 
-    // Type Covered (16-bit integer)
-    temp_rdata[0].data = create_atom_type(2, &type_covered[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[0]) == 2);
-
-    // Algorithm (8-bit integer)
-    temp_rdata[1].data = create_atom_type(1, &algorithm[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[1]) == 1);
-
-    // Labels (8-bit integer)
-    temp_rdata[2].data = create_atom_type(1, &labels[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[2]) == 1);
-
-    // Original TTL (32-bit integer)
-    temp_rdata[3].data = create_atom_type(4, &ttl[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[3]) == 4);        
-
-    //  Signature Expiration (32-bit integer)
-    temp_rdata[4].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[4]) == 4);   
-
-    // Signature Inception (32-bit integer)
-    temp_rdata[5].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[5]) == 4); 
-
-    // Key Tag (16-bit integer)
-    temp_rdata[6].data = create_atom_type(2, &key_tag[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[6]) == 2);
-
-    // Signers Name        - Domain Name
-    temp_rdata[7].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[7]) == 4);  
-
-    // Signature            - Binary Data
-    temp_rdata[8].data = create_atom_type(4, &signature[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[8]) == 4);  
-    
-    CuAssert(tc, "", val_algo_get_condensed_size(&rr, &sig_len) == 3);
-    CuAssert(tc, "", sig_len == 0);  
-    
-    for(int i=0; i<9; i++) {
-        free(temp_rdata[i].data);
-    }    
+    // signature too short to hold the header
+    fill_signature(signature, 6);
+    rr = create_rrsig(TYPE_RRSIG, ML_DSA_44_MTL_ALGOID, signature, 4);
+    CuAssert(tc, "", val_algo_get_condensed_size(rr, &sig_len) == 3);
+    CuAssert(tc, "", sig_len == 0);
+    free(rr);
 }
 
-static void get_other_record_type(CuTest *tc, uint16_t rrtype, uint16_t rr_count, uint8_t algo) {
-	rdata_atom_type temp_rdata[MAXRDATALEN];
-    size_t cond_len = 75 + 2 + (6*16);
-    size_t sig_len = 0;
-    rr_type rr;
-    rr.owner = NULL;    
-    rr.ttl = 86400;
-    rr.type = rrtype;
-    rr.klass = CLASS_IN;
-    rr.rdata_count = rr_count;
-    rr.rdatas = &temp_rdata[0];
-
-    uint8_t type_covered[] = {46, 00};
-    uint8_t algorithm[] = {algo};
-    uint8_t labels[] = {2};
-    uint8_t ttl[] = {0x00, 0x01, 0x51, 0x80};
-    uint8_t blank[] = {0x00, 0x00, 0x00, 0x00};
-    uint8_t key_tag[] = {0xaa, 0xaa};
+static void get_other_record_type(CuTest *tc, uint16_t rrtype, uint16_t rdlength, uint8_t algo) {
     uint8_t signature[1024];
-    memset(&signature[0], 0xff, 1024); 
-    // Set the sibling count to 6
-    signature[75] = 0x00;
-    signature[76] = 0x06;
-
-    // Type Covered (16-bit integer)
-    temp_rdata[0].data = create_atom_type(2, &type_covered[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[0]) == 2);
-
-    // Algorithm (8-bit integer)
-    temp_rdata[1].data = create_atom_type(1, &algorithm[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[1]) == 1);
-
-    // Labels (8-bit integer)
-    temp_rdata[2].data = create_atom_type(1, &labels[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[2]) == 1);
-
-    // Original TTL (32-bit integer)
-    temp_rdata[3].data = create_atom_type(4, &ttl[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[3]) == 4);        
-
-    //  Signature Expiration (32-bit integer)
-    temp_rdata[4].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[4]) == 4);   
-
-    // Signature Inception (32-bit integer)
-    temp_rdata[5].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[5]) == 4); 
-
-    // Key Tag (16-bit integer)
-    temp_rdata[6].data = create_atom_type(2, &key_tag[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[6]) == 2);
-
-    // Signers Name        - Domain Name
-    temp_rdata[7].data = create_atom_type(4, &blank[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[7]) == 4);  
-
-    // Signature            - Binary Data
-    temp_rdata[8].data = create_atom_type(cond_len, &signature[0]);
-    CuAssert(tc, "", rdata_atom_size(temp_rdata[8]) == cond_len);  
+    size_t sig_len = 0;
+    rr_type* rr;
     
-    CuAssert(tc, "", val_algo_get_condensed_size(&rr, &sig_len) == 2);
-    CuAssert(tc, "", sig_len == 0);  
-    
-    for(int i=0; i<9; i++) {
-        free(temp_rdata[i].data);
+    // signature too short to hold the header
+    fill_signature(signature, 6);
+    rr = create_rrsig(rrtype, algo, signature, FULL_SIG_LEN);
+    if (rdlength != 0) {
+        rr->rdlength = rdlength; /* truncate rdata */
     }
+    CuAssert(tc, "", val_algo_get_condensed_size(rr, &sig_len) == 2);
+    CuAssert(tc, "", sig_len == 0);
+    free(rr);
 }
 
 static void call_null_params(CuTest *tc) {
-    rr_type rr;
+    uint8_t signature[1024];
     size_t sig_len = 0;
-
+    rr_type* rr;
+    
+    // signature too short to hold the header
+    fill_signature(signature, 6);
+    rr = create_rrsig(TYPE_RRSIG, ML_DSA_44_MTL_ALGOID, signature, FULL_SIG_LEN);
     CuAssert(tc, "", val_algo_get_condensed_size(NULL, &sig_len) == 1);
-    CuAssert(tc, "", val_algo_get_condensed_size(&rr, NULL) == 1);
+    CuAssert(tc, "", val_algo_get_condensed_size(rr, NULL) == 1);
+    free(rr);
 }
 
 
@@ -396,13 +213,13 @@ static void get_condensed_size(CuTest *tc)
     get_condensed_size_invalid_header(tc);    
 
     // Test invalid record type (Not RRSIG)
-    get_other_record_type(tc, TYPE_DNSKEY, 8, 130);
+    get_other_record_type(tc, TYPE_DNSKEY, 0, ML_DSA_44_MTL_ALGOID);
 
-    // Test invalid data field length
-    get_other_record_type(tc, TYPE_RRSIG, 2, 130);
+    // Test invalid data field length (no room for signed namer)
+    get_other_record_type(tc, TYPE_RRSIG, 4, ML_DSA_44_MTL_ALGOID);
 
-    // Test not MTL mode vs MTL mode
-    get_other_record_type(tc, TYPE_RRSIG, 8, 13); 
+    // Test not MTL vs MTL 
+    get_other_record_type(tc, TYPE_RRSIG, 0, 13); 
     
     // Test with null parameters
     call_null_params(tc);
@@ -477,8 +294,8 @@ static void check_sigtag_match(CuTest *tc)
 
 static void check_leaf_index_from_condensed(CuTest *tc) {
     uint64_t leaf_index = 0;
-    rr_type rr;
-    uint8_t sig_data[] = {0x01, 0x00,0x00, // Flags
+    rr_type* rr;
+    uint8_t sig_data[] = {   0x00,0x00, // Flags
                              0x47,0xd4,0x0e,0xf2,0x94,0x7f,0x48,0xf0,0xca,0xbd,0x32,0x9f,0xa2,0x50,0x33,0x6c,  // SID
                              0xc0,0x81,0xf8,0x33,0x49,0xe9,0xa7,0x53,0xd7,0xa1,0xf7,0xef,0x1a,0x23,0xb1,0x3d,
                              0x97,0x35,0x98,0xb9,0x02,0x83,0xfe,0x2f,0xd3,0xe8,0x17,0x06,0x8e,0x68,0x15,0x85, // Randomizer
@@ -486,35 +303,22 @@ static void check_leaf_index_from_condensed(CuTest *tc) {
                              0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x08, // Target Rung Left
                              0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x08, // Target Run Right
                              0x00,0x00}; // Sib Hash Count
-    size_t sig_data_size =  77;
+    size_t sig_data_size =  76;
+    rr = create_rrsig(TYPE_RRSIG, ML_DSA_44_MTL_ALGOID, sig_data, sig_data_size);
 
-    rr.type = TYPE_RRSIG;
-    rr.rdata_count = 9;
-    rr.rdatas = malloc(9 * sizeof(rdata_atom_type *));
-    // Setup the Sig Algo Record
-    rr.rdatas[1].data = malloc(2);
-    rr.rdatas[1].data[0] = 1;
-    rr.rdatas[1].data[1] = ML_DSA_44_MTL_ALGOID;
-    // Setup the condensed sig 
-    rr.rdatas[8].data = malloc(1+sig_data_size);
-    rr.rdatas[8].data[0] = sig_data_size;
-    memcpy(&rr.rdatas[8].data[1], sig_data, sig_data_size);
-
-    CuAssert(tc, "SIGTAG check leaf index determination - Valid", val_algo_get_leaf_index_from_condensed(&rr, &leaf_index) == MTL_OK);
+    CuAssert(tc, "SIGTAG check leaf index determination - Valid", val_algo_get_leaf_index_from_condensed(rr, &leaf_index) == MTL_OK);
     CuAssert(tc, "SIGTAG check leaf index determination - Valid", leaf_index == 8);
 
     // Check invalid length buffers
-    rr.rdatas[8].data[0] = sig_data_size/2;
-    CuAssert(tc, "SIGTAG check leaf index determination - Valid", val_algo_get_leaf_index_from_condensed(&rr, &leaf_index) == MTL_BUFFER_ERROR);
+    rr->rdlength -= sig_data_size/2 + 1;
+    CuAssert(tc, "SIGTAG check leaf index determination - Valid", val_algo_get_leaf_index_from_condensed(rr, &leaf_index) == MTL_BUFFER_ERROR);
     CuAssert(tc, "SIGTAG check leaf index determination - Valid", leaf_index == 0);
 
     // Test Null Parameters
     CuAssert(tc, "SIGTAG check leaf index determination - NULL", val_algo_get_leaf_index_from_condensed(NULL, &leaf_index) == MTL_NULL_PARAMETERS);
-    CuAssert(tc, "SIGTAG check leaf index determination - NULL", val_algo_get_leaf_index_from_condensed(&rr, NULL) == MTL_NULL_PARAMETERS);
+    CuAssert(tc, "SIGTAG check leaf index determination - NULL", val_algo_get_leaf_index_from_condensed(rr, NULL) == MTL_NULL_PARAMETERS);
 
-    free(rr.rdatas[1].data);
-    free(rr.rdatas[8].data);
-    free(rr.rdatas);
+    free(rr);
 
 }
 

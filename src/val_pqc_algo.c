@@ -32,18 +32,18 @@
 */
 #include "val_pqc_algo.h"
 #include <string.h>
+#include "namedb.h"
+#include "util.h"
 
 PQC_DNSSEC_ALGOS sig_algos[] = {
-    {"ML-DSA-44",                         18, ALGO_LIBOQS, ENABLED, 1312, 16},
-    {"ML-DSA-65",                        100, ALGO_LIBOQS, ENABLED, 1952, 24},
-    {"ML-DSA-87",                        101, ALGO_LIBOQS, ENABLED, 2592, 32},
-    {"SLH_DSA_PURE_SHA2_128S",           102, ALGO_LIBOQS, ENABLED,  128, 16},
-    {"SLH_DSA_PURE_SHAKE_128S",          103, ALGO_LIBOQS, ENABLED,  128, 16},
-    {"ML-DSA-44-MTL-SHAKE-128",          118, ALGO_MTLLIB, ENABLED, 1312, 16},
-    {"ML-DSA-65-MTL-SHAKE-192",          110, ALGO_MTLLIB, ENABLED, 1952, 24},
-    {"ML-DSA-87-MTL-SHAKE-256",          111, ALGO_MTLLIB, ENABLED, 2592, 32},
-    {"SLH-DSA-SHA2-128s-MTL-SHA2-128",   112, ALGO_MTLLIB, ENABLED,  128, 16},
-    {"SLH-DSA-SHAKE-128s-MTL-SHAKE-128", 113, ALGO_MTLLIB, ENABLED,  128, 16},
+    {"ML-DSA-44",                         18, ALGO_OPENSSL, ENABLED, 1312, 16},
+    {"ML-DSA-65",                        100, ALGO_OPENSSL, ENABLED, 1952, 24},
+    {"ML-DSA-87",                        101, ALGO_OPENSSL, ENABLED, 2592, 32},
+    {"SLH-DSA-SHAKE-128s",          103, ALGO_OPENSSL, ENABLED,  128, 16},
+    {"MTL-ML-DSA-44",          19, ALGO_MTLLIB, ENABLED, 1312, 16},
+    {"MTL-ML-DSA-65",          110, ALGO_MTLLIB, ENABLED, 1952, 16},
+    {"MTL-ML-DSA-87",          111, ALGO_MTLLIB, ENABLED, 2592, 16},
+    {"MTL-SLH-DSA-SHAKE-128s", 113, ALGO_MTLLIB, ENABLED,  128, 16},
     {NULL, 0, ALGO_NONE, DISABLED, 0, 0}};
 
 /**
@@ -180,26 +180,28 @@ uint8_t val_algo_get_condensed_size(rr_type* rr, size_t* sig_length)
         size_t   buffer_size = 0;  
         uint16_t sibling_count = 0;
         size_t   condensed_sig_size = 0;
+        const uint8_t* sig = NULL;
+        uint16_t siglen = 0;
 
         // Validate that the rr is the right type and has the right data fields
         if((rr->type != TYPE_RRSIG) ||
-        (rr->rdata_count < 8) ||
+        (!rr_rrsig_signature(rr, &sig, &siglen)) ||
         (!rr_rrsig_algorithm_mtl(rr))) {
             return MTL_INVALID_RECORD;
         }
 
-        // Get the header_len plus 1 for the DNSSEC type.
+        // Get the header_len.
         // The offset doesn't include sibiling count or hash data
-        header_len = val_algo_get_condensed_sig_header_size(rr_rrsig_algorithm(rr)) + 1;
+        header_len = val_algo_get_condensed_sig_header_size(rr_rrsig_algorithm(rr));
         hash_size = val_algo_get_hash_size(rr_rrsig_algorithm(rr));
-        buffer_size = rdata_atom_size(rr->rdatas[8]);
+        buffer_size = siglen;
 
         // The sibiling count is the next 2 bytes (if present)
         if(buffer_size < header_len + 2) {
             return MTL_BUFFER_ERROR;
         }
 
-        sibling_count = ntohs(*(uint16_t *)(rdata_atom_data(rr->rdatas[8]) + header_len));
+        sibling_count = read_uint16(sig + header_len);
 
         /* Each sibling is 16 bytes, skipping them
         * skips the complete Authentication Path
@@ -275,8 +277,7 @@ uint8_t val_algo_sigtag_match(uint8_t* signed_ladder, size_t signed_ladder_len, 
 
         // If there was no match need to not return 1, but if edns sigtag is enabled 
         // save this ladder in the edns list so that future requests are condensed (deuplicated)
-        if ((match_found != 1) && 
-            (edns->sigtag_enabled)) {
+        if ((match_found != 1)) {
             for (int i=0; i<MAX_SIG_TAGS*2; i++) {
                 if (edns->sigtags_list[i].sid_length == 0) {
                     edns->sigtags_list[i].max_ladder_index = max_right;
@@ -319,9 +320,13 @@ uint8_t val_algo_get_leaf_index_from_condensed(rr_type* rr, uint64_t* leaf_index
         }
 
         if(sig_len >= 58) {
-            buffer_create_from(&signature, rdata_atom_data(rr->rdatas[8]), sig_len);
-            uint8_t* ptr =  rdata_atom_data(rr->rdatas[8]);
-            buffer_skip(&signature, 51); // 1 byte for DNS flag and 50 bytes for sig-header
+            const uint8_t* sig = NULL;
+            uint16_t siglen = 0;
+            if (!rr_rrsig_signature(rr, &sig, &siglen)) {
+                return MTL_INVALID_RECORD;
+            }
+            buffer_create_from(&signature, (void*)sig, sig_len);
+            buffer_skip(&signature, 50); // 50 bytes for sig-header (flag, SID, randomizer)
             *leaf_index = buffer_read_u64(&signature);   
         }
     #endif

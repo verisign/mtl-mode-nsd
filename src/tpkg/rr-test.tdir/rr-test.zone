@@ -65,6 +65,37 @@ $ORIGIN blaat.nl.
 @	IN LOC   32   7 19 S 116 2 25.999 E 10m
 @	IN LOC   42 21 28.764 N 71 00 51.617 W -44.99m 2000m
 
+; draft-eastlake-kitchen-sink
+@	IN SINK 64 1 TkxuZXRMYWJzLm5s
+
+; draft-ietf-dnsop-dnssec-trust-history
+@	IN TALINK h0 h2
+h0	IN TALINK .  h1
+h1	IN TALINK h0 h2
+h2	IN TALINK h1 .
+
+; draft-durand-doa-over-dns
+@	IN DOA 0 1 2 "" bWFpbHRvOmxhYnNAbmxuZXRsYWJzLm5s
+	IN DOA 0 100000 200 example/nothing -
+
+; https://web.archive.org/web/20190112072924/http://www.broadband-forum.org/ftp/pub/approved-specs/af-dans-0152.000.pdf
+@	IN ATMA 39.246f.00.0e7c9c.0312.0001.0001.000012345678.00
+	IN ATMA +358.400.1234567
+
+; RFC 8777
+@	IN AMTRELAY 200 0 0 .
+	IN AMTRELAY 10 0 1 203.0.113.15
+	IN AMTRELAY 10 0 2 2001:db8::15
+	IN AMTRELAY 128 1 3 amtrelays.example.com.
+
+; draft-johnson-dns-ipn-cla-07 Section 3.1.
+@	IN IPN 100
+        IN IPN 100.100
+	IN IPN 10000000000000000000
+
+*._dsync	IN	DSYNC	CDS	1 5359 cds-scanner.example.net.
+*._dsync	IN	DSYNC	CSYNC	1 5360 csync-scanner.example.net.
+
 $ORIGIN blaat.nl.
 
 dotted\.label IN MX 10 foo\ bar\.nl
@@ -133,3 +164,112 @@ eui64		IN EUI64 00-00-5e-ef-00-00-00-2a
 mail	IN	TXT	Test-String"Test-String"
 mail	IN	TXT	foo.bar.test
 csync	IN	CSYNC	66 3 A NS AAAA
+
+ninfo	IN	NINFO	"This zone is for testing parsing and printing of the different RR types"
+rkey	IN	RKEY	512 255 2 ACDtkdVR2HWmc0HPEwkrM+SOrWZd8yPTAytLYZj2u33KgwABAgAg6jav 9rTK68C8j+kfLv7+re8KAb1qJXqdSrmL+1l3Js4=
+resinfo	IN	RESINFO	qnamemin exterr=15-17 infourl=https://resolver.example.com/guide
+wallet	IN	WALLET	BTC 1H6WkSHdqVahBKczJrs9bBfFYhUHrP5R2F
+	IN	WALLET	BCH 1PdRYCYMv7RA8PwxQZ1Q3aCYC4gxKVwFPu
+	IN	WALLET	NMC MwKMAXMaXPFQTSCiVD5zHucmA6r3gaAnra
+cla	IN	CLA	CP-V4-V6 TCP-V6-V7
+ta	IN	TA	56039 13 2 4104805B43928FC573F0704A2C1B5A10BAA2878DE26B8535DDE77517 C154CE9F
+dlv	IN	DLV	56039 13 2 4104805B43928FC573F0704A2C1B5A10BAA2878DE26B8535DDE77517C154CE9F
+
+; GPOS examples from RFC1712
+marsh.gpos	IN	GPOS	-32.6882 116.8652 10.0
+lillee.gpos	IN	GPOS	-32.6882 116.8652 10.0
+hinault.gpos	IN	GPOS	-22.6882 116.8652 250.0
+ambrose.gpos	IN	GPOS	-32.6882 116.8652 10.0
+
+hip1		IN	HIP	( 2 200100107B1A74DF365639CC39F1D578
+                                  AwEAAbdxyhNuSutc5EMzxTs9LBPCIkOFH8cIvM4p9+LrV4e19WzK00+CI6zBCQTdtWsuxKbWIy87UOoJTwkUs7lBu+Upr1gsNrut79ryra+bSRGQb1slImA8YVJyuIDsj7kwzG7jnERNqnWxZ48AWkskmdHaVDP4BcelrTI3rMXdXF5D )
+hip2		IN	HIP	( 2 200100107B1A74DF365639CC39F1D578
+                                  AwEAAbdxyhNuSutc5EMzxTs9LBPCIkOFH8cIvM4p9+LrV4e19WzK00+CI6zBCQTdtWsuxKbWIy87UOoJTwkUs7lBu+Upr1gsNrut79ryra+bSRGQb1slImA8YVJyuIDsj7kwzG7jnERNqnWxZ48AWkskmdHaVDP4BcelrTI3rMXdXF5D
+                                  rvs.example.com. )
+
+hip3		IN	HIP	( 2 200100107B1A74DF365639CC39F1D578
+                                  AwEAAbdxyhNuSutc5EMzxTs9LBPCIkOFH8cIvM4p9+LrV4e19WzK00+CI6zBCQTdtWsuxKbWIy87UOoJTwkUs7lBu+Upr1gsNrut79ryra+bSRGQb1slImA8YVJyuIDsj7kwzG7jnERNqnWxZ48AWkskmdHaVDP4BcelrTI3rMXdXF5D
+                                  rvs1.example.com.
+                                  rvs2.example.com. )
+
+; EID and NIMLOC examples from draft-ietf-nimrod-dns-01
+VENERA	EID	813F 4B7C DAB3 4217
+	NIMLOC	( 3227 45
+		  0A 01 00 34 )
+	NIMLOC	752341 59EAC4 5780 0920
+
+VAXA	EID	3141 5926 5358 9793
+	NIMLOC	752341 59EAC4 5780 0921
+
+; HHIT and BRID examples from https://www.rfc-editor.org/rfc/rfc9886.html#name-registrant-hhit-and-brid
+2.b.6.c.b.4.a.9.9.6.4.2.8.0.3.1 IN HHIT (
+    gxJpM2ZmOCAwMDBhWQEYMIIBFDCBx6AD
+    AgECAgFUMAUGAytlcDArMSkwJwYDVQQD
+    DCAyMDAxMDAzZmZlMDAwYTA1MjYwZWQ0
+    Mzc2YjI1NmUyODAeFw0yNTA0MDkyMTEz
+    MDBaFw0yNTA0MDkyMjEzMDBaMAAwKjAF
+    BgMrZXADIQDJLi+dl+iWD5tfFlT4sJA5
+    +drcW88GHqxPDOp56Oh3+qM7MDkwNwYD
+    VR0RAQH/BC0wK4cQIAEAP/4ACgUTCCRp
+    mkvGsoYXaHR0cHM6Ly9oZGEuZXhhbXBs
+    ZS5jb20wBQYDK2VwA0EA0DbcdngC7/BB
+    /aLjZmLieo0ZFCDbd/KIxAy+3X2KtT4J
+    todVxRMPAkN6o008gacbNfTG8p9npEcD
+    eYhesl2jBQ==
+)
+2.b.6.c.b.4.a.9.9.6.4.2.8.0.3.1 IN BRID (
+    owAAAYIEUQEgAQA//gAKBRMIJGmaS8ay
+    AogFWIkB+t72Zwrt9mcgAQA//gAABV5g
+    oVcekaC3mZDVsEtyoYBm1AkrUsfUmU+3
+    wWvX6MH0QP+o0E/x4T8gAQA//gAABV5g
+    oVcekaC3vC9m1JguvXt7W2o4wxPumaT1
+    IP3TQN3fQP28hpInSIlsSwq8UCNjm2ad
+    7pdTvm2EqfOJQNPKClvRZm4qTO5FDAVY
+    iQGX4PZnp+72ZyABAD/+AAoFZhXuRdQn
+    CaDOaB424RQa61YNbna8eWt7fLRU5GPM
+    sfEt4wo4AQGAPyABAD/+AAAFXmChVx6R
+    oLfv3q+mLRB3ya5TmjY8+3CzdoDZT9RZ
+    +XpN5hDiA6JyyxBJvUewxLzPNhTXQp8v
+    ED71XAE82tMmt3fB4zbzWNQLBViJAQrh
+    9mca7/ZnIAEAP/4ACgUmDtQ3ayVuKIIz
+    /a61BovBSFnRE6Dt/PjcB4FOPdJ2Xmtb
+    guBNBwWXIAEAP/4ACgVmFe5F1CcJoIjy
+    CriJCxAyAWTOHPmlHL02MKSpsHviiTze
+    qwBH9K/Rrz41CYix9HazAIOAZO8FcfU5
+    M+WLLJZoaQWBHnMbTQwFWIkB3OL2Z+zw
+    9mcgAQA//gAKBRMIJGmaS8ayyS4vnZfo
+    lg+bXxZU+LCQOfna3FvPBh6sTwzqeejo
+    d/ogAQA//gAKBSYO1DdrJW4ogOfc8jTi
+    mYLmTOOyFZoUx2jOOwtB1jnqUJr6bYaw
+    MoPrR3MlKGBGWsVz1yXNqUURoCqYdwsY
+    e61vd5i6YJqnAQ==
+)
+; UNECE and ISO examples from draft-woodcock-faltstrom-external-registry-rrtypes
+@ IN UNECE 16 - JPTYO "place of inspection"
+@ IN UNECE 16 - KENBO "distribution hub"
+@ IN UNECE 19 - 1 "mode: maritime"
+@ IN UNECE 19 - 4 "mode: air"
+@ IN UNECE 20 640 H18 "protected wetland area"
+@ IN UNECE 20 12500 MTQ "reservoir volume"
+@ IN UNECE 20 5 MGM "active ingredient per dose"
+@ IN UNECE 20 8500 E22 "container capacity, TEU"
+@ IN UNECE 20 -18 CEL "cold-chain storage temperature"
+@ IN UNECE 20 90 DAY "shelf life"
+@ IN UNECE 20 24 MON "warranty period"
+@ IN UNECE 20 230 VLT "supply voltage"
+@ IN UNECE 20 11 KWT "charger output"
+@ IN UNECE 20 ? P1 "moisture content, assay pending"
+@ IN UNECE 21 12 PX "pallets"
+@ IN UNECE 21 2 CR "crates, artworks on loan"
+@ IN UNECE 21 3 RL "reels, fibre-optic cable"
+@ IN UNECE 21 2 PO "diplomatic pouches"
+@ IN UNECE 24 - 219 "status: delivery pending"
+@ IN ISO 639 - ar "working language"
+@ IN ISO 639 - yue "crew lingua franca"
+@ IN ISO 3166-1 - QA "flag state"
+@ IN ISO 3166-2 - US-CA "state of incorporation"
+@ IN ISO 4217 125000 USD "declared cargo value"
+@ IN ISO 4217 2400000+-50000 EUR "insured value, hull and machinery"
+@ IN ISO 4217 780000+-? CHF "salvage award, assessment ongoing"
+@ IN ISO 4217 ? ZAR "customs value pending appraisal"
+
